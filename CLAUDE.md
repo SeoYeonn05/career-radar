@@ -32,4 +32,22 @@ Build a local-first Python application that discovers relevant companies, collec
 - Never skip necessary security checks or tests to save usage.
 
 ## Safety
-Ask before destructive operations, paid external services, publishing, or sending data outside this machine.
+Ask before destructive operations, paid external services, going live, or sending data outside this machine. "Going live" means merging, deploying, or enabling automatic execution or external writes; it does not include the normal GitHub development workflow below.
+
+### Autonomous once the user has approved the scope
+After the user approves a scope of work, do these without asking again. They are the normal way to finish approved work:
+- Code changes and tests within the approved scope.
+- Creating a feature branch.
+- Committing.
+- Pushing the feature branch to the remote.
+- Creating a pull request, or updating the existing PR for that work.
+
+Never commit secrets, `.env`, `config/profile.json`, or the local SQLite database (see Working rules).
+
+### Separate user approval required
+- Merging a PR or anything into `main`, and committing directly to `main`.
+- Deploying to a real service.
+- Enabling real automatic execution or external-system writes (for example `--execute` for a watcher, posting comments, or sending data to external services).
+- Using paid services.
+- Any work outside the approved scope.
+- Deleting data or other hard-to-reverse actions (including force-push and deleting branches or PRs).
