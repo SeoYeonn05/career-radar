@@ -15,18 +15,19 @@ class AlreadyRunningError(Exception):
     """Another watcher holds the lock for this state file."""
 
 
-def lock_path_for(state_path: Path) -> Path:
-    return state_path.with_suffix(".lock")
+# One global lock for every watcher, independent of --state-file, repo or issue.
+DEFAULT_LOCK_PATH = Path.home() / ".career-radar" / "watcher.lock"
 
 
 @contextmanager
-def single_instance(state_path: Path) -> Iterator[Path]:
-    """Hold an exclusive non-blocking lock tied to `state_path` for the with-block.
+def single_instance(lock_path: Path | None = None) -> Iterator[Path]:
+    """Hold an exclusive non-blocking global lock for the with-block.
 
-    shortcut: the lock is per state file; two watchers started with different
-    --state-file values are not excluded. Upgrade if multiple state files are used.
+    shortcut: one watcher at a time on the whole machine (also keeps the shared
+    state file free of concurrent writes); move to per-issue locks when several
+    issues must be watched in parallel.
     """
-    lock_path = lock_path_for(state_path)
+    lock_path = lock_path or DEFAULT_LOCK_PATH
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:

@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         # Held for the whole run, including --once, before any GitHub or Claude call.
-        with single_instance(args.state_file):
+        with single_instance():
             run(args.repo, args.issue, args.interval, args.execute, args.once, args.state_file)
     except KeyboardInterrupt:
         logger.info("Stopped by user")
