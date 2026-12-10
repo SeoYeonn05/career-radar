@@ -247,7 +247,7 @@
       var el = composer();
       var send = sendButton();
       if (!el || !send) { // A disabled send button is normal while the composer is empty.
-        status.textContent = "입력창 또는 전송 버튼을 찾지 못해 대기 중입니다.";
+        status.textContent = "요소 진단: 입력창 " + (el ? "발견" : "없음") + " · 전송 버튼 " + (send ? "발견" : "없음");
         return;
       }
       var current = el instanceof HTMLTextAreaElement ? el.value : el.innerText;
