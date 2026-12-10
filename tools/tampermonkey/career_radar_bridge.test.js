@@ -720,3 +720,116 @@ test("preview rows and the top numbers always agree, at every migration stage", 
     assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);   // no double counting
   }
 });
+
+// ---------- manual skip / restore (explicit click only, outbox only) ----------
+
+const NOW = "2026-12-11T01:00:00.000Z";
+const snapshot = (store, k) => JSON.stringify(store.get(k, null));
+const inboxEntry = (n) => ({ key: `5:${n}`, issue: 5, commentId: n, author: "owner", createdAt: iso(n), body: `b${n}`, url: `https://github.com/${FULL}/issues/5#issuecomment-${n}` });
+const stateOf = (store) => Object.fromEntries(core.effectiveQueue(inboxOf(store), outboxOf(store), store.get(core.keys.LEGACY_QUEUE_KEY, [])).map((e) => [e.key, e.status]));
+
+test("skip: queued -> skipped in the outbox only, with time and reason", () => {
+  const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)], [core.keys.LEGACY_QUEUE_KEY]: [legacyItem(1, "queued")] });
+  const before = [snapshot(store, core.keys.INBOX_KEY), snapshot(store, core.keys.LEGACY_QUEUE_KEY)];
+  assert.equal(core.skipItem(store, "5:1", NOW), true);
+  const rec = outboxOf(store)["5:1"];
+  assert.equal(rec.status, "skipped");
+  assert.equal(rec.skippedAt, NOW);
+  assert.ok(rec.note.includes("직접"));
+  assert.deepEqual([snapshot(store, core.keys.INBOX_KEY), snapshot(store, core.keys.LEGACY_QUEUE_KEY)], before);
+  assert.deepEqual(stateOf(store), { "5:1": "skipped", "5:2": "queued" });
+  const s = core.summarize(inboxOf(store), outboxOf(store), store.get(core.keys.LEGACY_QUEUE_KEY, []));
+  assert.deepEqual([s.queued, s.skipped], [1, 1]);
+  assert.equal(core.buildPreview(inboxOf(store), outboxOf(store), []).find((r) => r.key === "5:1").status, "skipped");
+});
+
+test("restore: removes only the skipped record and the item is queued again", () => {
+  const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)] });
+  core.skipItem(store, "5:1", NOW);
+  core.finishDelivery(store, "5:2", "x", "sent");           // no record: must not change anything
+  assert.equal(core.restoreItem(store, "5:2"), false);
+  assert.equal(core.restoreItem(store, "5:1"), true);
+  assert.deepEqual(outboxOf(store), {});
+  assert.deepEqual(stateOf(store), { "5:1": "queued", "5:2": "queued" });
+  assert.equal(core.restoreItem(store, "5:1"), false);       // nothing left to restore
+});
+
+test("a skipped item is never chosen for sending and cannot be claimed", () => {
+  const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)] });
+  core.skipItem(store, "5:1", NOW);
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), []).key, "5:2");
+  assert.equal(core.claim(store, "5:1", "tab", NOW), false);
+  assert.equal(outboxOf(store)["5:1"].status, "skipped");
+  core.skipItem(store, "5:2", NOW);
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), []), null);
+});
+
+test("an item that is already claimed is not skipped (no overwrite of a claim)", () => {
+  const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1)] });
+  assert.equal(core.claim(store, "5:1", "tab", NOW), true);
+  assert.equal(core.skipItem(store, "5:1", NOW), false);
+  assert.equal(outboxOf(store)["5:1"].status, "sending");
+});
+
+test("skip is refused unless the effective status is queued", () => {
+  const legacy = [legacyItem(1, "sent", { sentAt: NOW }), legacyItem(2, "needs_attention"), legacyItem(3, "sending"), { key: "broken", status: "queued" }];
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(4), inboxEntry(5), inboxEntry(6)],
+    [core.keys.LEGACY_QUEUE_KEY]: legacy,
+    [core.keys.OUTBOX_KEY]: { "5:4": { status: "sent", sentAt: NOW }, "5:5": { status: "needs_attention" }, "5:6": { status: "skipped", skippedAt: NOW } },
+  });
+  const before = snapshot(store, core.keys.OUTBOX_KEY);
+  for (const key of ["5:1", "5:2", "5:3", "5:4", "5:5", "5:6", "legacy-unverified:3:broken", "broken", "9:9"]) {
+    assert.equal(core.skipItem(store, key, NOW), false, key);
+  }
+  assert.equal(snapshot(store, core.keys.OUTBOX_KEY), before);
+  for (const rec of [{ status: "sent" }, { status: "sending" }, { status: "needs_attention" }]) {
+    const st = makeStore({ [core.keys.OUTBOX_KEY]: { "5:1": rec } });
+    assert.equal(core.restoreItem(st, "5:1"), false);          // restore only undoes a skip
+    assert.equal(outboxOf(st)["5:1"].status, rec.status);
+  }
+});
+
+test("a legacy queued item can be skipped and stays skipped through migration and restore", async () => {
+  const legacy = [legacyItem(1, "queued"), legacyItem(2, "queued")];
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacy });         // nothing migrated yet
+  assert.equal(core.skipItem(store, "5:1", NOW), true);
+  assert.deepEqual(stateOf(store), { "5:1": "skipped", "5:2": "queued" });
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), legacy), null); // not in the inbox yet
+  await monitorFor(makeGithub(), store).pollOnce();                          // monitor copies content
+  core.migrateOutbox(store);                                                 // receiver carries status
+  assert.deepEqual(stateOf(store), { "5:1": "skipped", "5:2": "queued" });
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), legacy).key, "5:2");
+  assert.equal(core.restoreItem(store, "5:1"), true);
+  assert.deepEqual(stateOf(store), { "5:1": "queued", "5:2": "queued" });
+  assert.deepEqual(store.get(core.keys.LEGACY_QUEUE_KEY, []), legacy);        // old queue untouched
+});
+
+test("a skipped record survives housekeeping: it is not pruned and not reaped", () => {
+  const old = "2026-01-01T00:00:00.000Z";
+  const outbox = { "5:1": { status: "skipped", skippedAt: old } };
+  assert.ok(core.pruneOutbox(outbox, [], Date.now())["5:1"]);
+  assert.ok(core.pruneOutbox(outbox, [inboxEntry(1)], Date.now())["5:1"]);
+  const store = makeStore({ [core.keys.OUTBOX_KEY]: outbox });
+  assert.equal(core.reapStale(store, Date.now()), 0);
+  assert.equal(outboxOf(store)["5:1"].status, "skipped");
+});
+
+test("rendering, preview and summary never skip or write anything", () => {
+  const raw = { [core.keys.INBOX_KEY]: [inboxEntry(1)], [core.keys.LEGACY_QUEUE_KEY]: [legacyItem(2, "queued")] };
+  const store = { get: (k, d) => (k in raw ? structuredClone(raw[k]) : d), set() { throw new Error("must not write"); } };
+  core.previewFromStore(store);
+  core.summarize(store.get(core.keys.INBOX_KEY, []), {}, store.get(core.keys.LEGACY_QUEUE_KEY, []));
+  core.nextQueued(store.get(core.keys.INBOX_KEY, []), {}, store.get(core.keys.LEGACY_QUEUE_KEY, []));
+  // the only callers of skipItem are the click handler: no timer, listener or housekeeping path
+  const source = fs.readFileSync(path.join(__dirname, "career_radar_bridge.user.js"), "utf8");
+  const calls = source.split("\n").map((l, i) => [i, l]).filter(([, l]) => /\bskipItem\(/.test(l) && !/function skipItem/.test(l));
+  assert.equal(calls.length, 1);
+  const at = calls[0][0];
+  const context = source.split("\n").slice(Math.max(0, at - 6), at + 1).join("\n");
+  assert.ok(context.includes('addEventListener("click"') && context.includes("window.confirm"));
+  const start = source.indexOf("// ---- preview UI start");
+  const end = source.indexOf("// ---- preview UI end ----");
+  assert.ok(source.slice(start, end).includes("renderPreview(false)"));
+  assert.equal(/setInterval\([^)]*skipItem|ValueChangeListener\([^)]*skipItem/.test(source), false);
+});

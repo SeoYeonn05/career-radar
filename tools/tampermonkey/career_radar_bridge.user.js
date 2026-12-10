@@ -221,7 +221,7 @@
     return carried;
   }
 
-  var KNOWN_STATUSES = { queued: true, sending: true, sent: true, needs_attention: true };
+  var KNOWN_STATUSES = { queued: true, sending: true, sent: true, needs_attention: true, skipped: true };
 
   function normalizeStatus(status) { return KNOWN_STATUSES[status] ? status : "needs_attention"; }
 
@@ -272,7 +272,7 @@
   }
 
   function summarize(inbox, outbox, legacyQueue) {
-    var counts = { queued: 0, sending: 0, sent: 0, needs_attention: 0 };
+    var counts = { queued: 0, sending: 0, sent: 0, needs_attention: 0, skipped: 0 };
     var lastSentAt = null;
     effectiveQueue(inbox, outbox, legacyQueue).forEach(function (e) {
       counts[e.status]++;
@@ -284,7 +284,7 @@
 
   // ---------- read-only queue preview model ----------
 
-  var STATUS_LABELS = { queued: "전달 대기", sending: "처리 중", sent: "전송 완료", needs_attention: "확인 필요" };
+  var STATUS_LABELS = { queued: "전달 대기", sending: "처리 중", sent: "전송 완료", needs_attention: "확인 필요", skipped: "건너뜀" };
 
   // Only GitHub links are rendered as links.
   function safeCommentUrl(url) {
@@ -297,6 +297,7 @@
       key: item.key,
       issue: Number.isInteger(item.issue) ? item.issue : null,
       commentId: Number.isInteger(item.commentId) ? item.commentId : null,
+      valid: validLegacyItem(item),
       author: item.author || "알 수 없음",
       createdAt: item.createdAt || null,
       url: safeCommentUrl(item.url),
@@ -353,6 +354,32 @@
     var record = outbox[key];
     if (!record || record.owner !== tabId) return false;
     outbox[key] = Object.assign({}, record, extra || {}, { status: status });
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
+  // Receiver side, only from an explicit click. Records "skipped" in the outbox for an item whose
+  // effective status is "queued" (inbox or not-yet-migrated legacy item). Inbox and legacy queue are
+  // never touched. Refuses when any outbox record exists, so it cannot overwrite a claim.
+  function skipItem(store, key, nowIso) {
+    var inbox = asArray(store.get(INBOX_KEY, []));
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var entry = effectiveQueue(inbox, outbox, asArray(store.get(LEGACY_QUEUE_KEY, [])))
+      .filter(function (e) { return e.key === key; })[0];
+    if (!entry || entry.status !== "queued" || outbox[key]) return false;
+    if (entry.source !== "inbox" && entry.source !== "legacy") return false;
+    outbox[key] = { status: "skipped", skippedAt: nowIso, note: "사용자가 직접 건너뜀 (" + nowIso + ")" };
+    store.set(OUTBOX_KEY, outbox);
+    var again = asMap(store.get(OUTBOX_KEY, {}));
+    return !!again[key] && again[key].status === "skipped";
+  }
+
+  // Receiver side, only from an explicit click. Removes just the "skipped" outbox record, so the item
+  // is queued again (by its inbox entry or its old-queue status). Any other record is left alone.
+  function restoreItem(store, key) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    if (!outbox[key] || outbox[key].status !== "skipped") return false;
+    delete outbox[key];
     store.set(OUTBOX_KEY, outbox);
     return true;
   }
@@ -552,6 +579,8 @@
     STATUS_LABELS: STATUS_LABELS,
     effectiveQueue: effectiveQueue,
     nextQueued: nextQueued,
+    skipItem: skipItem,
+    restoreItem: restoreItem,
     claim: claim,
     finishDelivery: finishDelivery,
     reapStale: reapStale,
@@ -754,6 +783,7 @@
         "전송 완료: " + sent + "개\n" +
         "처리 중: " + sending + "개\n" +
         "확인 필요: " + attention + "개\n" +
+        "건너뜀: " + summary.skipped + "개\n" +
         "마지막 전달: " + (lastSent ? new Date(lastSent.sentAt).toLocaleString() : "기록 없음") + "\n" +
         "대상 경로: " + (GM_getValue(TARGET_KEY, "") || "미지정");
     }
@@ -826,6 +856,26 @@
           body.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;max-height:160px;overflow:auto;font:12px/1.4 ui-monospace,monospace";
           body.textContent = row.body ? row.body.slice(0, 5000) + (row.body.length > 5000 ? "\n…(이하 생략)" : "") : "(본문 없음)";
           box.appendChild(body);
+        }
+        // Buttons exist only on explicit-click actions; rendering itself never changes anything.
+        var canSkip = row.status === "queued" && row.valid && (row.source === "inbox" || row.source === "legacy");
+        var canRestore = row.status === "skipped";
+        if (canSkip || canRestore) {
+          var action = document.createElement("button");
+          action.type = "button";
+          action.textContent = canSkip ? "건너뛰기" : "대기열로 복구";
+          action.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+          action.addEventListener("click", function () {
+            if (canSkip) {
+              if (!window.confirm("이 댓글을 ChatGPT로 전달하지 않고 건너뜁니다. (나중에 복구할 수 있습니다)")) return;
+              skipItem(store, row.key, new Date().toISOString());
+            } else {
+              restoreItem(store, row.key);
+            }
+            render();
+            renderPreview(true);
+          });
+          box.appendChild(action);
         }
         previewBox.appendChild(box);
       });
