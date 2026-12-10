@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.1.0
+// @version      0.1.1
 // @description  Forwards new marked Claude review comments from Career Radar issues to one selected ChatGPT conversation.
 // @match        https://github.com/SeoYeonn05/career-radar/issues/*
 // @match        https://chatgpt.com/*
@@ -196,7 +196,16 @@
     }
 
     function sendButton() {
-      return document.querySelector('button[data-testid="send-button"]') ||
+      var el = composer();
+      var footer = el && el.closest("[data-composer-footer-responsive]");
+      if (footer) {
+        return footer.querySelector('button[aria-label="보내기"]') ||
+          footer.querySelector('button[data-testid="send-button"]') ||
+          footer.querySelector('button[aria-label="Send prompt"]') ||
+          footer.querySelector('button[aria-label="Send"]');
+      }
+      return document.querySelector('button[aria-label="보내기"]') ||
+        document.querySelector('button[data-testid="send-button"]') ||
         document.querySelector('button[aria-label="Send prompt"]') ||
         document.querySelector('button[aria-label="Send"]');
     }
