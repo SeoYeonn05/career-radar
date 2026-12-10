@@ -12,7 +12,7 @@ const CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "tests
 const FULL = "SeoYeonn05/career-radar";
 const CLAUDE = "[CR-CLAUDE-REVIEW]";
 const CHATGPT = "[CR-CHATGPT-REVIEW]";
-const { QUEUE_KEY, TARGET_KEY, STATE_KEY } = core.keys;
+const { INBOX_KEY, OUTBOX_KEY, TARGET_KEY, STATE_KEY } = core.keys;
 const BASE = Date.parse("2026-12-11T00:00:00Z");
 const iso = (minutes) => new Date(Date.parse("2026-12-10T00:00:00Z") + minutes * 60000).toISOString().replace(".000Z", "Z");
 
@@ -150,13 +150,21 @@ test("a failing page or an unreachable cursor throws instead of returning a part
 
 // ---------- monitor: baseline, new comments, multiple issues, PRs ----------
 
+const inboxOf = (store) => store.get(INBOX_KEY, []);
+const outboxOf = (store) => store.get(OUTBOX_KEY, {});
+// What the receiver would see: every inbox item with its delivery status ("queued" = no record).
+const statusMap = (store) => {
+  const outbox = outboxOf(store);
+  return Object.fromEntries(inboxOf(store).map((i) => [i.key, outbox[i.key] ? outbox[i.key].status : "queued"]));
+};
+
 test("first run baselines existing Claude comments; later ones from any issue are queued", async () => {
   const gh = makeGithub();
   gh.add(10, 1, claude("old one"));
   const store = makeStore();
   const monitor = monitorFor(gh, store);
   assert.deepEqual(await monitor.pollOnce(), { initialized: true, added: 0 });
-  assert.equal(store.get(QUEUE_KEY, []).length, 0);
+  assert.equal(inboxOf(store).length, 0);
   assert.equal(store.get(STATE_KEY).seen[10].status, "baseline");
 
   gh.add(20, 3, claude("issue three"));
@@ -164,10 +172,10 @@ test("first run baselines existing Claude comments; later ones from any issue ar
   gh.add(22, 3, `${CHATGPT}\nnot for us`);
   gh.add(23, 3, "plain comment");
   assert.equal((await monitor.pollOnce()).added, 2);
-  const queue = store.get(QUEUE_KEY);
-  assert.deepEqual(queue.map((q) => [q.key, q.issue, q.commentId, q.status]), [["3:20", 3, 20, "queued"], ["8:21", 8, 21, "queued"]]);
+  assert.deepEqual(inboxOf(store).map((q) => [q.key, q.issue, q.commentId]), [["3:20", 3, 20], ["8:21", 8, 21]]);
+  assert.deepEqual(statusMap(store), { "3:20": "queued", "8:21": "queued" });
   assert.equal((await monitor.pollOnce()).added, 0);          // already seen
-  assert.equal(store.get(QUEUE_KEY).length, 2);
+  assert.equal(inboxOf(store).length, 2);
 });
 
 test("requests the repository-wide endpoint newest first", async () => {
@@ -187,11 +195,11 @@ test("PR comments are never queued, by URL or by issue metadata", async () => {
   gh.kinds[5] = "pr";
   gh.add(22, 6, claude());
   assert.equal((await monitor.pollOnce()).added, 1);
-  assert.deepEqual(store.get(QUEUE_KEY).map((q) => q.issue), [6]);
+  assert.deepEqual(inboxOf(store).map((q) => q.issue), [6]);
   assert.equal(store.get(STATE_KEY).seen[21].status, "skipped");
 });
 
-test("a failed page or failed metadata lookup changes neither state nor queue", async () => {
+test("a failed page or failed metadata lookup changes neither state nor inbox", async () => {
   const gh = makeGithub();
   const store = makeStore();
   const monitor = monitorFor(gh, store);
@@ -208,7 +216,7 @@ test("a failed page or failed metadata lookup changes neither state nor queue", 
   assert.equal((await monitor.pollOnce()).added, 1);           // recovered, nothing was lost
 });
 
-test("a crash between the queue write and the state write does not duplicate the item", async () => {
+test("a crash between the inbox write and the state write does not duplicate the item", async () => {
   const gh = makeGithub();
   const store = makeStore();
   const monitor = monitorFor(gh, store);
@@ -216,39 +224,134 @@ test("a crash between the queue write and the state write does not duplicate the
   gh.add(20, 3, claude());
   store.failSetFor = STATE_KEY;
   await assert.rejects(monitor.pollOnce(), /storage write failed/);
-  assert.equal(store.get(QUEUE_KEY).length, 1);
+  assert.equal(inboxOf(store).length, 1);
   store.failSetFor = null;
   await monitor.pollOnce();
-  assert.equal(store.get(QUEUE_KEY).length, 1);
+  assert.equal(inboxOf(store).length, 1);
 });
 
-// ---------- queue retention ----------
+// ---------- the two tabs never write the same key (the lost-update bug) ----------
 
-test("more than 100 unsent items are never dropped; only old sent records age out", async () => {
+test("a comment found by the monitor while the receiver is delivering another is not lost", async () => {
   const gh = makeGithub();
-  const unsent = [];
-  for (let i = 0; i < 150; i++) {
-    const status = ["queued", "sending", "needs_attention"][i % 3];
-    unsent.push({ key: `9:${1000 + i}`, issue: 9, commentId: 1000 + i, status });
+  const store = makeStore();
+  const monitor = monitorFor(gh, store);
+  await monitor.pollOnce();
+  gh.add(20, 3, claude("A"));
+  await monitor.pollOnce();                                     // inbox: A
+  assert.equal(core.claim(store, "3:20", "receiver", "2026-12-11T00:00:00Z"), true);
+  gh.add(21, 3, claude("B"));
+  await monitor.pollOnce();                                     // monitor adds B while A is "sending"
+  assert.equal(core.finishDelivery(store, "3:20", "receiver", "sent", { sentAt: "2026-12-11T00:00:05Z" }), true);
+  assert.deepEqual(statusMap(store), { "3:20": "sent", "3:21": "queued" });
+});
+
+test("the monitor never writes the outbox and the receiver never writes the inbox", async () => {
+  const gh = makeGithub();
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: [{ key: "3:19", issue: 3, commentId: 19, status: "sent", sentAt: "2026-12-10T00:00:00.000Z" }] });
+  await monitorFor(gh, store).pollOnce();
+  gh.add(20, 3, claude());
+  const outboxBefore = JSON.stringify(store.data.get(OUTBOX_KEY));
+  await monitorFor(gh, store).pollOnce();
+  assert.equal(JSON.stringify(store.data.get(OUTBOX_KEY)), outboxBefore);
+
+  const inboxBefore = JSON.stringify(store.data.get(INBOX_KEY));
+  core.migrateOutbox(store);
+  core.claim(store, "3:20", "r", "2026-12-11T00:00:00Z");
+  core.finishDelivery(store, "3:20", "r", "sent", { sentAt: "2026-12-11T00:00:01Z" });
+  core.reapStale(store, BASE);
+  store.set(OUTBOX_KEY, core.pruneOutbox(outboxOf(store), inboxOf(store), BASE));
+  assert.equal(JSON.stringify(store.data.get(INBOX_KEY)), inboxBefore);
+});
+
+// ---------- no unsent comment is lost, none is sent twice ----------
+
+test("an item is delivered exactly once even with two receivers draining the same inbox", () => {
+  const items = [1, 2, 3, 4].map((n) => ({ key: `3:${n}`, issue: 3, commentId: n, createdAt: iso(n) }));
+  const store = makeStore({ [INBOX_KEY]: items });
+  const sent = [];
+  const tabs = ["tab-a", "tab-b"];
+  for (let turn = 0; turn < 12; turn++) {
+    const tab = tabs[turn % 2];
+    const item = core.nextQueued(inboxOf(store), outboxOf(store));
+    if (!item) break;
+    if (core.claim(store, item.key, tab, "2026-12-11T00:00:00Z")) {
+      sent.push(item.key);
+      core.finishDelivery(store, item.key, tab, "sent", { sentAt: "2026-12-11T00:00:01Z" });
+    }
   }
-  const old = { key: "9:1", issue: 9, commentId: 1, status: "sent", sentAt: "2026-10-01T00:00:00.000Z" };
-  const recent = { key: "9:2", issue: 9, commentId: 2, status: "sent", sentAt: "2026-12-10T00:00:00.000Z" };
-  const store = makeStore({ [QUEUE_KEY]: [old, ...unsent, recent] });
+  assert.deepEqual(sent, ["3:1", "3:2", "3:3", "3:4"]);
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store)), null);
+});
+
+test("a claim that loses the race backs off, and only the owner can finish", () => {
+  const items = [{ key: "3:1", issue: 3, commentId: 1, createdAt: iso(1) }];
+  const store = makeStore({ [INBOX_KEY]: items });
+  const realSet = store.set;
+  store.set = (k, v) => {                       // tab-a overwrites right after tab-b's write
+    realSet(k, v);
+    if (k === OUTBOX_KEY && v["3:1"] && v["3:1"].owner === "tab-b") realSet(k, { "3:1": { status: "sending", owner: "tab-a" } });
+  };
+  assert.equal(core.claim(store, "3:1", "tab-b", "2026-12-11T00:00:00Z"), false);
+  assert.equal(core.finishDelivery(store, "3:1", "tab-b", "sent"), false);
+  assert.equal(outboxOf(store)["3:1"].owner, "tab-a");
+  assert.equal(core.claim(store, "3:1", "tab-c", "2026-12-11T00:00:00Z"), false);   // already taken
+});
+
+test("a stale sending record becomes needs_attention and is never queued again", () => {
+  const items = [1, 2].map((n) => ({ key: `3:${n}`, issue: 3, commentId: n, createdAt: iso(n) }));
+  const store = makeStore({
+    [INBOX_KEY]: items,
+    [OUTBOX_KEY]: {
+      "3:1": { status: "sending", owner: "dead-tab", attemptedAt: "2026-12-10T23:00:00Z" },
+      "3:2": { status: "sending", owner: "live-tab", attemptedAt: "2026-12-10T23:58:00Z" },
+    },
+  });
+  assert.equal(core.reapStale(store, BASE), 1);
+  assert.equal(outboxOf(store)["3:1"].status, "needs_attention");
+  assert.equal(outboxOf(store)["3:2"].status, "sending");
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store)), null);
+});
+
+test("more than 100 undelivered items are never dropped; only old delivered ones age out", async () => {
+  const gh = makeGithub();
+  const inbox = [];
+  const outbox = {};
+  for (let i = 0; i < 150; i++) {
+    const key = `9:${1000 + i}`;
+    inbox.push({ key, issue: 9, commentId: 1000 + i, createdAt: iso(i) });
+    if (i % 3 === 1) outbox[key] = { status: "sending", owner: "x", attemptedAt: "2026-12-10T23:59:00Z" };
+    if (i % 3 === 2) outbox[key] = { status: "needs_attention", note: "check" };
+  }
+  inbox.push({ key: "9:1", issue: 9, commentId: 1, createdAt: iso(1) }, { key: "9:2", issue: 9, commentId: 2, createdAt: iso(2) });
+  outbox["9:1"] = { status: "sent", sentAt: "2026-10-01T00:00:00.000Z" };    // old: may age out
+  outbox["9:2"] = { status: "sent", sentAt: "2026-12-10T00:00:00.000Z" };    // recent: kept
+  const store = makeStore({ [INBOX_KEY]: inbox, [OUTBOX_KEY]: outbox });
   const monitor = monitorFor(gh, store);
   await monitor.pollOnce();
   gh.add(20, 3, claude());
   await monitor.pollOnce();
-  const queue = store.get(QUEUE_KEY);
-  assert.equal(queue.filter((q) => q.status !== "sent").length, 151);
-  assert.ok(queue.some((q) => q.key === "9:2") && !queue.some((q) => q.key === "9:1"));
+  const keys = inboxOf(store).map((i) => i.key);
+  assert.equal(keys.filter((k) => k.startsWith("9:1") && k !== "9:1").length, 150);
+  assert.ok(keys.includes("9:2") && !keys.includes("9:1") && keys.includes("3:20"));
+  // the receiver drops an outbox record only after its inbox entry is gone
+  const pruned = core.pruneOutbox(outbox, inbox, BASE);
+  assert.ok(pruned["9:1"], "old sent record is kept while the inbox still has the item");
+  assert.equal(core.pruneOutbox(outbox, inbox.filter((i) => i.key !== "9:1"), BASE)["9:1"], undefined);
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store)).key, "9:1000");   // oldest undelivered goes first
+  assert.equal(statusMap(store)["3:20"], "queued");
 });
 
-test("pruneQueue keeps every unsent item regardless of count", () => {
-  const items = Array.from({ length: 300 }, (_, i) => ({ key: `1:${i}`, status: i % 2 ? "queued" : "needs_attention" }));
-  assert.equal(core.pruneQueue(items, BASE).length, 300);
-});
+// ---------- v0.1.x queue migration ----------
 
-// ---------- v0.1.4 migration ----------
+const LEGACY_QUEUE = [
+  { key: "5:101", issue: 5, commentId: 101, status: "queued", body: CLAUDE, createdAt: iso(101), url: "u101" },
+  { key: "5:100", issue: 5, commentId: 100, status: "sent", sentAt: "2026-12-10T00:00:00.000Z", createdAt: iso(100) },
+  { key: "broken", status: "queued", body: "no ids" },
+  { key: "5:103", issue: 5, commentId: "103", status: "queued" },
+  { key: "5:104", issue: 5, commentId: 104, status: "sending", attemptedAt: "2026-12-10T23:59:00.000Z", createdAt: iso(104) },
+  { key: "5:105", issue: 5, commentId: 105, status: "needs_attention", note: "manual check", createdAt: iso(105) },
+];
 
 const legacyStore = () => makeStore({
   cr_bridge_issue_5_seen: { 101: "queued", 102: "baseline" },
@@ -256,55 +359,74 @@ const legacyStore = () => makeStore({
   cr_bridge_issue_6_seen: { 201: "baseline" },
   cr_bridge_issue_6_initialized: true,
   [TARGET_KEY]: "/c/abc-123",
-  [QUEUE_KEY]: [
-    { key: "5:101", issue: 5, commentId: 101, status: "queued", body: CLAUDE },
-    { key: "5:100", issue: 5, commentId: 100, status: "sent", sentAt: "2026-12-10T00:00:00.000Z" },
-    { key: "broken", status: "queued", body: "no ids" },
-    { key: "5:103", issue: 5, commentId: "103", status: "queued" },
-    { key: "5:104", issue: 5, commentId: 104, status: "sending" },
-  ],
+  [core.keys.LEGACY_QUEUE_KEY]: LEGACY_QUEUE,
 });
 
-test("migration keeps legacy keys, the ChatGPT target and the queue; unverifiable items need attention", async () => {
-  const gh = makeGithub();
-  gh.add(101, 5, claude());                       // already queued by v0.1.4
-  gh.add(102, 5, claude());                       // seen as baseline by v0.1.4
-  gh.add(300, 5, claude());                       // issue 5 was watched; v0.1.4 would have queued it
-  gh.add(400, 9, claude());                       // issue never watched: baseline only
-  const store = legacyStore();
-  const legacyBefore = JSON.stringify(["cr_bridge_issue_5_seen", "cr_bridge_issue_5_initialized", "cr_bridge_issue_6_seen", "cr_bridge_issue_6_initialized"].map((k) => store.get(k)));
-  await monitorFor(gh, store).pollOnce();
+const LEGACY_KEYS = ["cr_bridge_issue_5_seen", "cr_bridge_issue_5_initialized", "cr_bridge_issue_6_seen", "cr_bridge_issue_6_initialized", core.keys.LEGACY_QUEUE_KEY, TARGET_KEY];
 
-  assert.equal(JSON.stringify(["cr_bridge_issue_5_seen", "cr_bridge_issue_5_initialized", "cr_bridge_issue_6_seen", "cr_bridge_issue_6_initialized"].map((k) => store.get(k))), legacyBefore);
-  assert.equal(store.get(TARGET_KEY), "/c/abc-123");
-  const byKey = Object.fromEntries(store.get(QUEUE_KEY).map((q) => [q.key, q]));
-  assert.equal(byKey["5:101"].status, "queued");
-  assert.equal(byKey["5:100"].status, "sent");
-  assert.equal(byKey["5:104"].status, "sending");
-  assert.equal(byKey["broken"].status, "needs_attention");
-  assert.equal(byKey["5:103"].status, "needs_attention");       // comment id is not a number
-  assert.equal(byKey["5:300"].status, "queued");
-  assert.equal(byKey["9:400"], undefined);
-  const seen = store.get(STATE_KEY).seen;
-  assert.equal(seen[101].status, "legacy");
-  assert.equal(seen[400].status, "baseline");
-});
+async function migrateBothSides(store, gh, receiverFirst) {
+  const monitor = monitorFor(gh, store);
+  if (receiverFirst) core.migrateOutbox(store);
+  await monitor.pollOnce();
+  core.migrateOutbox(store);
+}
+
+for (const receiverFirst of [false, true]) {
+  test(`v0.1.x queue migrates without loss (${receiverFirst ? "receiver" : "monitor"} tab first)`, async () => {
+    const gh = makeGithub();
+    gh.add(101, 5, claude());                       // already queued by v0.1.x
+    gh.add(300, 5, claude());                       // issue 5 was watched; v0.1.x would have queued it
+    gh.add(400, 9, claude());                       // issue never watched: baseline only
+    const store = legacyStore();
+    const before = JSON.stringify(LEGACY_KEYS.map((k) => store.get(k)));
+    await migrateBothSides(store, gh, receiverFirst);
+
+    assert.equal(JSON.stringify(LEGACY_KEYS.map((k) => store.get(k))), before);   // old keys and target untouched
+    assert.equal(store.get(TARGET_KEY), "/c/abc-123");
+    const inbox = Object.fromEntries(inboxOf(store).map((i) => [i.key, i]));
+    assert.deepEqual(Object.keys(inbox).sort(), ["5:100", "5:101", "5:104", "5:105", "5:300"]);
+    assert.equal(inbox["5:101"].body, CLAUDE);
+    assert.equal(inbox["9:400"], undefined);
+    assert.deepEqual(statusMap(store), { "5:101": "queued", "5:100": "sent", "5:104": "sending", "5:105": "needs_attention", "5:300": "queued" });
+    // unverifiable items are kept visible as needs_attention, never sent
+    const unverified = Object.entries(outboxOf(store)).filter(([k]) => k.startsWith("legacy-unverified:"));
+    assert.equal(unverified.length, 2);
+    assert.ok(unverified.every(([, r]) => r.status === "needs_attention" && r.legacyItem));
+    const summary = core.summarize(inboxOf(store), outboxOf(store));
+    assert.deepEqual([summary.queued, summary.sending, summary.sent, summary.needs_attention], [2, 1, 1, 3]);
+    assert.equal(store.get(STATE_KEY).seen[101].status, "legacy");
+    assert.equal(store.get(STATE_KEY).seen[400].status, "baseline");
+    assert.deepEqual([core.nextQueued(inboxOf(store), outboxOf(store)).key], ["5:101"]);
+  });
+}
 
 test("migration is idempotent", async () => {
   const gh = makeGithub();
   gh.add(300, 5, claude());
   const store = legacyStore();
-  const monitor = monitorFor(gh, store);
-  await monitor.pollOnce();
+  await migrateBothSides(store, gh, false);
   const afterFirst = JSON.stringify([...store.data]);
-  await monitor.pollOnce();
-  await monitor.pollOnce();
+  await migrateBothSides(store, gh, false);
+  await migrateBothSides(store, gh, true);
   assert.equal(JSON.stringify([...store.data]), afterFirst);
-  // a brand-new state (e.g. after clearing only the v2 key) must not re-queue legacy comments either
+  // even if only the v2 state is lost, legacy comments are not queued a second time
   store.data.delete(STATE_KEY);
+  store.data.delete(core.keys.MIGRATED_INBOX_KEY);
   await monitorFor(gh, store).pollOnce();
-  assert.equal(store.get(QUEUE_KEY).filter((q) => q.key === "5:101").length, 1);
-  assert.equal(store.get(QUEUE_KEY).filter((q) => q.key === "5:300").length, 1);
+  assert.equal(inboxOf(store).filter((q) => q.key === "5:101").length, 1);
+  assert.equal(inboxOf(store).filter((q) => q.key === "5:300").length, 1);
+});
+
+test("a 150-item v0.1.x queue loses nothing in migration", async () => {
+  const legacy = Array.from({ length: 150 }, (_, i) => ({
+    key: `7:${500 + i}`, issue: 7, commentId: 500 + i, createdAt: iso(i), status: ["queued", "needs_attention", "sending"][i % 3],
+    attemptedAt: "2026-12-10T23:59:00.000Z",
+  }));
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacy });
+  await migrateBothSides(store, makeGithub(), false);
+  assert.equal(inboxOf(store).length, 150);
+  const summary = core.summarize(inboxOf(store), outboxOf(store));
+  assert.deepEqual([summary.queued, summary.sending, summary.needs_attention], [50, 50, 50]);
 });
 
 // ---------- rate limit, backoff, polling interval ----------

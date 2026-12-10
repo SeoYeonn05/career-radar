@@ -34,10 +34,20 @@
   var MAX_PAGES = 20;
   var RATE_RESERVE = 10;              // requests kept free for manual use
   var SENT_RETENTION_MS = 30 * 24 * 3600 * 1000;
-  // Storage keys. The queue and target keys are unchanged from v0.1.x, so the ChatGPT
-  // receiver and the selected conversation keep working without any data move.
-  var QUEUE_KEY = "cr_bridge_queue_v1";
-  var TARGET_KEY = "cr_bridge_target_path_v1";
+  // Storage keys. Every key has exactly ONE writer, so two tabs can never overwrite each
+  // other's changes (GM storage has no atomic read-modify-write):
+  //   INBOX  - written only by the GitHub monitor: new comments to deliver (content only)
+  //   OUTBOX - written only by the ChatGPT receiver: delivery status per comment key
+  //   STATE / LEASE - written only by the GitHub monitor
+  // The effective queue is INBOX joined with OUTBOX; no outbox record means "queued".
+  // LEGACY_QUEUE_KEY (v0.1.x) is read once for migration and never modified or deleted.
+  var INBOX_KEY = "cr_bridge_inbox_v2";
+  var OUTBOX_KEY = "cr_bridge_outbox_v2";
+  var LEGACY_QUEUE_KEY = "cr_bridge_queue_v1";
+  var MIGRATED_INBOX_KEY = "cr_bridge_migrated_inbox_v2";
+  var MIGRATED_OUTBOX_KEY = "cr_bridge_migrated_outbox_v2";
+  var TARGET_KEY = "cr_bridge_target_path_v1";       // unchanged: the selected conversation
+  var STALE_SENDING_MS = 10 * 60 * 1000;
   var STATE_KEY = "cr_bridge_state_v2";
   var LEASE_KEY = "cr_bridge_monitor_lease_v2";
   var LEGACY_SEEN_RE = /^cr_bridge_issue_(\d+)_seen$/;
@@ -124,35 +134,159 @@
 
   // ---------- queue and migration ----------
 
-  // Only delivered (sent) records age out. Anything not yet delivered is never removed.
-  function pruneQueue(queue, nowMs) {
-    return queue.filter(function (item) {
-      if (item.status !== "sent" || !item.sentAt) return true;
-      return nowMs - Date.parse(item.sentAt) <= SENT_RETENTION_MS;
-    });
+  function asArray(value) { return Array.isArray(value) ? value : []; }
+  function asMap(value) { return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
+
+  // `store` is { get(key, default), set(key, value) } (GM storage, or a fake in tests).
+
+  function isOldSent(record, nowMs) {
+    return !!record && record.status === "sent" && !!record.sentAt && nowMs - Date.parse(record.sentAt) > SENT_RETENTION_MS;
   }
 
-  // v0.1.x items whose issue number or comment id cannot be verified are never auto-sent.
-  function validateQueue(queue) {
-    var changed = false;
-    queue.forEach(function (item) {
-      if (item.status !== "queued") return;
-      var ok = Number.isInteger(item.issue) && item.issue > 0 &&
-        Number.isInteger(item.commentId) && item.commentId > 0 &&
-        item.key === item.issue + ":" + item.commentId;
-      if (!ok) {
-        item.status = "needs_attention";
-        item.note = "마이그레이션: issue 번호 또는 댓글 ID를 확인할 수 없어 자동 전송하지 않습니다.";
-        changed = true;
+  // Monitor side. Removes only entries that were delivered long ago; undelivered ones stay forever.
+  function pruneInbox(inbox, outbox, nowMs) {
+    return inbox.filter(function (item) { return !isOldSent(outbox[item.key], nowMs); });
+  }
+
+  // Receiver side. An outbox record is kept while its inbox entry exists, otherwise a pruned
+  // delivery record could make a still-present item look "queued" again.
+  function pruneOutbox(outbox, inbox, nowMs) {
+    var live = {};
+    inbox.forEach(function (item) { live[item.key] = true; });
+    var out = {};
+    Object.keys(outbox).forEach(function (key) {
+      if (live[key] || !isOldSent(outbox[key], nowMs)) out[key] = outbox[key];
+    });
+    return out;
+  }
+
+  function validLegacyItem(item) {
+    return !!item && Number.isInteger(item.issue) && item.issue > 0 &&
+      Number.isInteger(item.commentId) && item.commentId > 0 &&
+      item.key === item.issue + ":" + item.commentId;
+  }
+
+  function contentOf(item) {
+    return {
+      key: item.key, repo: item.repo || FULL, issue: item.issue, commentId: item.commentId,
+      author: item.author || "unknown", url: item.url, createdAt: item.createdAt, body: item.body || ""
+    };
+  }
+
+  // Monitor side, idempotent: copy the CONTENT of verifiable v0.1.x items into the inbox.
+  function migrateInbox(store) {
+    if (store.get(MIGRATED_INBOX_KEY, false)) return 0;
+    var inbox = asArray(store.get(INBOX_KEY, []));
+    var have = {};
+    inbox.forEach(function (item) { have[item.key] = true; });
+    var added = 0;
+    asArray(store.get(LEGACY_QUEUE_KEY, [])).forEach(function (item) {
+      if (!validLegacyItem(item) || have[item.key]) return;
+      inbox.push(contentOf(item));
+      have[item.key] = true;
+      added++;
+    });
+    if (added) store.set(INBOX_KEY, inbox);
+    store.set(MIGRATED_INBOX_KEY, true);   // after the data, so an interrupted run is simply repeated
+    return added;
+  }
+
+  // Receiver side, idempotent: carry over delivery STATUS. Unverifiable items are never sent;
+  // they stay visible as needs_attention with the original data attached.
+  function migrateOutbox(store) {
+    if (store.get(MIGRATED_OUTBOX_KEY, false)) return 0;
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var carried = 0;
+    asArray(store.get(LEGACY_QUEUE_KEY, [])).forEach(function (item, index) {
+      var valid = validLegacyItem(item);
+      var key = valid ? item.key : "legacy-unverified:" + index + ":" + String(item && item.key);
+      if (outbox[key]) return;
+      if (!valid) {
+        outbox[key] = {
+          status: "needs_attention",
+          note: "마이그레이션: issue 번호 또는 댓글 ID를 확인할 수 없어 자동 전송하지 않습니다.",
+          legacyItem: item
+        };
+      } else if (item.status === "queued" || !item.status) {
+        return;                              // stays queued: the inbox entry has no outbox record
+      } else if (["sending", "sent", "needs_attention"].indexOf(item.status) !== -1) {
+        outbox[key] = { status: item.status, owner: "legacy", attemptedAt: item.attemptedAt, sentAt: item.sentAt, note: item.note };
+      } else {
+        outbox[key] = { status: "needs_attention", note: "마이그레이션: 알 수 없는 상태 '" + item.status + "'", legacyItem: item };
       }
+      carried++;
     });
-    return changed;
+    store.set(OUTBOX_KEY, outbox);
+    store.set(MIGRATED_OUTBOX_KEY, true);
+    return carried;
   }
 
-  function enqueue(queue, comment) {
+  function statusOf(item, outbox) { return outbox[item.key] ? outbox[item.key].status : "queued"; }
+
+  function summarize(inbox, outbox) {
+    var counts = { queued: 0, sending: 0, sent: 0, needs_attention: 0 };
+    var inInbox = {};
+    inbox.forEach(function (item) { inInbox[item.key] = true; counts[statusOf(item, outbox)]++; });
+    Object.keys(outbox).forEach(function (key) { if (!inInbox[key]) counts[outbox[key].status]++; });
+    var lastSentAt = null;
+    Object.keys(outbox).forEach(function (key) {
+      var at = outbox[key].status === "sent" ? outbox[key].sentAt : null;
+      if (at && (!lastSentAt || at > lastSentAt)) lastSentAt = at;
+    });
+    counts.lastSentAt = lastSentAt;
+    return counts;
+  }
+
+  // Oldest comment that has no delivery record yet.
+  function nextQueued(inbox, outbox) {
+    return inbox
+      .filter(function (item) { return !outbox[item.key]; })
+      .sort(function (a, b) { return a.createdAt === b.createdAt ? a.commentId - b.commentId : (a.createdAt < b.createdAt ? -1 : 1); })[0] || null;
+  }
+
+  // Receiver side. Take the item before sending; a second receiver sees the record and backs off.
+  function claim(store, key, tabId, nowIso) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    if (outbox[key]) return false;
+    outbox[key] = { status: "sending", owner: tabId, attemptedAt: nowIso };
+    store.set(OUTBOX_KEY, outbox);
+    var again = asMap(store.get(OUTBOX_KEY, {}));
+    return !!again[key] && again[key].owner === tabId;
+  }
+
+  // Only the receiver that claimed the item may finish it.
+  function finishDelivery(store, key, tabId, status, extra) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var record = outbox[key];
+    if (!record || record.owner !== tabId) return false;
+    outbox[key] = Object.assign({}, record, extra || {}, { status: status });
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
+  // A "sending" record that never finished (tab closed mid-send) is never retried automatically:
+  // the message may or may not have gone out, so a person has to look.
+  function reapStale(store, nowMs) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var reaped = 0;
+    Object.keys(outbox).forEach(function (key) {
+      var record = outbox[key];
+      if (record.status !== "sending") return;
+      if (record.attemptedAt && nowMs - Date.parse(record.attemptedAt) <= STALE_SENDING_MS) return;
+      outbox[key] = Object.assign({}, record, {
+        status: "needs_attention",
+        note: "전송 중 상태가 끝나지 않았습니다. 중복 방지를 위해 자동 재전송하지 않습니다. ChatGPT 대화를 확인해 주세요."
+      });
+      reaped++;
+    });
+    if (reaped) store.set(OUTBOX_KEY, outbox);
+    return reaped;
+  }
+
+  function enqueue(inbox, comment) {
     var key = comment.issue + ":" + comment.id;
-    if (queue.some(function (x) { return x.key === key; })) return false;
-    queue.push({
+    if (inbox.some(function (x) { return x.key === key; })) return false;
+    inbox.push({
       key: key,
       repo: FULL,
       issue: comment.issue,
@@ -160,8 +294,7 @@
       author: comment.author,
       url: comment.url,
       createdAt: comment.createdAt,
-      body: comment.body,
-      status: "queued"
+      body: comment.body
     });
     return true;
   }
@@ -233,16 +366,15 @@
         m = LEGACY_INIT_RE.exec(key);
         if (m && deps.get(key, false)) initIssues[m[1]] = true;
       });
+      // Comments already in the v0.1.x queue count as seen, even if the per-issue lists lack them.
+      asArray(deps.get(LEGACY_QUEUE_KEY, [])).forEach(function (item) {
+        if (validLegacyItem(item) && !(item.commentId in seenIds)) seenIds[item.commentId] = item.issue;
+      });
       return { seenIds: seenIds, initIssues: initIssues };
     }
 
-    function loadQueue() {
-      var queue = deps.get(QUEUE_KEY, []);
-      return Array.isArray(queue) ? queue : [];
-    }
-
-    // Queue first, state second. If we stop in between, the next poll re-finds the comment
-    // and enqueue() skips it because the key already exists.
+    // Inbox first, state second. If we stop in between, the next poll re-finds the comment
+    // and enqueue() skips it because the key already exists. This tab never writes the outbox.
     async function commit(state, scan, fresh) {
       var kinds = Object.assign({}, state.kinds);
       for (var i = 0; i < fresh.length; i++) {
@@ -252,17 +384,16 @@
           kinds[issue] = meta && meta.pull_request ? "pr" : "issue";
         }
       }
-      var queue = loadQueue();
-      var changed = validateQueue(queue);
+      var inbox = asArray(deps.get(INBOX_KEY, []));
       var seen = Object.assign({}, state.seen);
       var added = 0;
       fresh.forEach(function (c) {
         if (kinds[c.issue] === "pr") { seen[c.id] = { issue: c.issue, status: "skipped" }; return; }
-        if (enqueue(queue, c)) added++;
+        if (enqueue(inbox, c)) added++;
         seen[c.id] = { issue: c.issue, status: "queued" };
       });
-      var pruned = pruneQueue(queue, deps.now());
-      if (added || changed || pruned.length !== queue.length) deps.set(QUEUE_KEY, pruned);
+      var pruned = pruneInbox(inbox, asMap(deps.get(OUTBOX_KEY, {})), deps.now());   // read-only use of the outbox
+      if (added || pruned.length !== inbox.length) deps.set(INBOX_KEY, pruned);
       var cursor = state.cursor;
       if (scan.newest && (!cursor || newer(scan.newest, cursor))) cursor = scan.newest;
       deps.set(STATE_KEY, { schema: 2, cursor: cursor, seen: seen, kinds: kinds });
@@ -286,6 +417,7 @@
     }
 
     async function pollOnce() {
+      migrateInbox({ get: deps.get, set: deps.set });
       var state = deps.get(STATE_KEY, null);
       if (!state || state.schema !== 2) return initialize();
       var scan = await scanRepo(commentsPage, state.cursor);
@@ -316,11 +448,21 @@
     isRequest: isRequest,
     parseRepoComments: parseRepoComments,
     scanRepo: scanRepo,
-    pruneQueue: pruneQueue,
-    validateQueue: validateQueue,
+    pruneInbox: pruneInbox,
+    pruneOutbox: pruneOutbox,
+    migrateInbox: migrateInbox,
+    migrateOutbox: migrateOutbox,
+    summarize: summarize,
+    nextQueued: nextQueued,
+    claim: claim,
+    finishDelivery: finishDelivery,
+    reapStale: reapStale,
     computeDelayMs: computeDelayMs,
     createMonitor: createMonitor,
-    keys: { QUEUE_KEY: QUEUE_KEY, TARGET_KEY: TARGET_KEY, STATE_KEY: STATE_KEY, LEASE_KEY: LEASE_KEY }
+    keys: {
+      INBOX_KEY: INBOX_KEY, OUTBOX_KEY: OUTBOX_KEY, LEGACY_QUEUE_KEY: LEGACY_QUEUE_KEY, TARGET_KEY: TARGET_KEY,
+      STATE_KEY: STATE_KEY, LEASE_KEY: LEASE_KEY, MIGRATED_INBOX_KEY: MIGRATED_INBOX_KEY, MIGRATED_OUTBOX_KEY: MIGRATED_OUTBOX_KEY
+    }
   };
   if (typeof module !== "undefined" && module.exports) {   // Node tests
     module.exports = core;
@@ -483,21 +625,26 @@
       return GM_getValue(TARGET_KEY, "") === location.pathname;
     }
 
+    // This tab writes only the outbox. The inbox belongs to the GitHub monitor tab.
+    var store = { get: function (k, d) { return GM_getValue(k, d); }, set: function (k, v) { GM_setValue(k, v); } };
+    var tabId = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
+
+    function housekeeping() {
+      migrateOutbox(store);
+      reapStale(store, Date.now());
+      var inbox = asArray(store.get(INBOX_KEY, []));
+      var outbox = asMap(store.get(OUTBOX_KEY, {}));
+      var pruned = pruneOutbox(outbox, inbox, Date.now());
+      if (Object.keys(pruned).length !== Object.keys(outbox).length) store.set(OUTBOX_KEY, pruned);
+    }
+
     function render() {
-      var q = GM_getValue(QUEUE_KEY, []);
-      if (!Array.isArray(q)) q = [];
-
-      function count(state) {
-        return q.filter(function (x) { return x.status === state; }).length;
-      }
-
-      var pending = count("queued");
-      var sending = count("sending");
-      var sent = count("sent");
-      var attention = count("needs_attention");
-      var lastSent = q
-        .filter(function (x) { return x.status === "sent" && x.sentAt; })
-        .sort(function (a, b) { return String(b.sentAt).localeCompare(String(a.sentAt)); })[0];
+      var summary = summarize(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})));
+      var pending = summary.queued;
+      var sending = summary.sending;
+      var sent = summary.sent;
+      var attention = summary.needs_attention;
+      var lastSent = summary.lastSentAt ? { sentAt: summary.lastSentAt } : null;
 
       connection.textContent = selected()
         ? "수신 대상 연결됨"
@@ -594,9 +741,8 @@
     async function drain() {
       if (busy || !selected() || generating()) return;
 
-      var q = GM_getValue(QUEUE_KEY, []);
-      if (!Array.isArray(q)) return;
-      var item = q.find(function (x) { return x.status === "queued"; });
+      housekeeping();
+      var item = nextQueued(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})));
       if (!item) return;
 
       var el = composer();
@@ -611,10 +757,11 @@
         return;
       }
 
+      if (!claim(store, item.key, tabId, new Date().toISOString())) {
+        status.textContent = "다른 수신기가 이미 처리 중이라 건너뜁니다.";
+        return;
+      }
       busy = true;
-      item.status = "sending";
-      item.attemptedAt = new Date().toISOString();
-      GM_setValue(QUEUE_KEY, q);
       render();
       status.textContent = "댓글 #" + item.commentId + "을 ChatGPT 입력창에 준비하는 중입니다.";
 
@@ -642,29 +789,16 @@
 
         await new Promise(function (resolve) { setTimeout(resolve, 2200); });
         var after = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
-        var latest = GM_getValue(QUEUE_KEY, []);
-        var row = latest.find(function (x) { return x.key === item.key; });
 
-        if (row) {
-          if (!after || !after.trim()) {
-            row.status = "sent";
-            row.sentAt = new Date().toISOString();
-            status.textContent = "댓글 #" + item.commentId + " ChatGPT 전달 완료";
-          } else {
-            row.status = "needs_attention";
-            row.note = "전송 후 입력창이 비워지지 않았습니다. 자동 재전송하지 않습니다.";
-            status.textContent = "전송 여부 확인 필요 · 중복 방지를 위해 자동 재전송하지 않습니다.";
-          }
-          GM_setValue(QUEUE_KEY, latest);
+        if (!after || !after.trim()) {
+          finishDelivery(store, item.key, tabId, "sent", { sentAt: new Date().toISOString() });
+          status.textContent = "댓글 #" + item.commentId + " ChatGPT 전달 완료";
+        } else {
+          finishDelivery(store, item.key, tabId, "needs_attention", { note: "전송 후 입력창이 비워지지 않았습니다. 자동 재전송하지 않습니다." });
+          status.textContent = "전송 여부 확인 필요 · 중복 방지를 위해 자동 재전송하지 않습니다.";
         }
       } catch (e) {
-        var latestQ = GM_getValue(QUEUE_KEY, []);
-        var failed = latestQ.find(function (x) { return x.key === item.key; });
-        if (failed) {
-          failed.status = "needs_attention";
-          failed.note = e.message;
-          GM_setValue(QUEUE_KEY, latestQ);
-        }
+        finishDelivery(store, item.key, tabId, "needs_attention", { note: e.message });
         status.textContent = "전송 확인 필요: " + e.message;
       } finally {
         busy = false;
@@ -672,7 +806,8 @@
       }
     }
 
-    GM_addValueChangeListener(QUEUE_KEY, function () { render(); drain(); });
+    GM_addValueChangeListener(INBOX_KEY, function () { render(); drain(); });
+    GM_addValueChangeListener(OUTBOX_KEY, function () { render(); });
     window.setInterval(function () { render(); drain(); }, 5000);
     render();
   }
