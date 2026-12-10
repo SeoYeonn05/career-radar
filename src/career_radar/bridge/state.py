@@ -1,11 +1,27 @@
-"""Watcher state, stored outside the repository (default ~/.career-radar)."""
+"""Watcher state (schema v2), stored outside the repository (default ~/.career-radar).
+
+File layout:
+    {"version": 2,
+     "repos": {"owner/repo": {cursor, requests, issue_attempts, daily, issue_kinds}},
+     "owner/repo#1": {...}}      <- legacy v1 entries, never modified or deleted here
+
+The legacy entries are preserved verbatim; a one-time backup copy is made before
+the first v2 write.
+"""
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_STATE_PATH = Path.home() / ".career-radar" / "bridge-state.json"
+STATE_VERSION = 2
+
+PENDING, HANDLED, FAILED, SKIPPED, NEEDS_ATTENTION = (
+    "pending", "handled", "failed", "skipped", "needs_attention",
+)
+STATUSES = (PENDING, HANDLED, FAILED, SKIPPED, NEEDS_ATTENTION)
 
 
 class StateError(Exception):
@@ -13,14 +29,22 @@ class StateError(Exception):
 
 
 @dataclass
-class State:
-    baseline_id: int
-    handled_ids: set[int] = field(default_factory=set)  # replied to, or reply already existed
-    failed_ids: set[int] = field(default_factory=set)  # Claude/post failed; not retried
+class Request:
+    issue: int
+    created_at: str
+    status: str = PENDING
 
 
-def _key(repo: str, issue: int) -> str:
-    return f"{repo}#{issue}"
+@dataclass
+class RepoState:
+    # Last point up to which every page was scanned and candidates were saved as requests.
+    cursor_created_at: str
+    cursor_id: int
+    requests: dict[int, Request] = field(default_factory=dict)  # also the global dedupe set
+    issue_attempts: dict[int, int] = field(default_factory=dict)  # Claude attempts per issue
+    daily_date: str = ""  # KST date (YYYY-MM-DD) the daily counter belongs to
+    daily_count: int = 0
+    issue_kinds: dict[int, str] = field(default_factory=dict)  # "issue" or "pr"
 
 
 def _read_all(path: Path) -> dict:
@@ -32,33 +56,86 @@ def _read_all(path: Path) -> dict:
         raise StateError(f"cannot read state file {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise StateError(f"state file {path} must contain a JSON object")
+    if int(data.get("version", 1)) > STATE_VERSION:
+        raise StateError(f"state file {path} is from a newer version; refusing to touch it")
     return data
 
 
-def load_state(path: Path, repo: str, issue: int) -> State | None:
-    """Return the saved state for this repo/issue, or None if it was never baselined."""
-    entry = _read_all(path).get(_key(repo, issue))
+def _to_json(state: RepoState) -> dict:
+    return {
+        "cursor": {"created_at": state.cursor_created_at, "id": state.cursor_id},
+        "requests": {
+            str(rid): {"issue": r.issue, "created_at": r.created_at, "status": r.status}
+            for rid, r in sorted(state.requests.items())
+        },
+        "issue_attempts": {str(k): v for k, v in sorted(state.issue_attempts.items())},
+        "daily": {"date": state.daily_date, "count": state.daily_count},
+        "issue_kinds": {str(k): v for k, v in sorted(state.issue_kinds.items())},
+    }
+
+
+def _from_json(entry: dict) -> RepoState:
+    requests = {}
+    for rid, r in entry["requests"].items():
+        if r["status"] not in STATUSES:
+            raise ValueError(f"unknown status {r['status']!r}")
+        requests[int(rid)] = Request(int(r["issue"]), r["created_at"], r["status"])
+    return RepoState(
+        cursor_created_at=entry["cursor"]["created_at"],
+        cursor_id=int(entry["cursor"]["id"]),
+        requests=requests,
+        issue_attempts={int(k): int(v) for k, v in entry["issue_attempts"].items()},
+        daily_date=entry["daily"]["date"],
+        daily_count=int(entry["daily"]["count"]),
+        issue_kinds={int(k): v for k, v in entry["issue_kinds"].items()},
+    )
+
+
+def load_repo_state(path: Path, repo: str) -> RepoState | None:
+    """Return the v2 state for a repo, or None if no baseline exists yet. Read-only."""
+    entry = _read_all(path).get("repos", {}).get(repo)
     if entry is None:
         return None
     try:
-        return State(
-            baseline_id=int(entry["baseline_id"]),
-            handled_ids={int(i) for i in entry.get("handled_ids", [])},
-            failed_ids={int(i) for i in entry.get("failed_ids", [])},
-        )
+        return _from_json(entry)
     except (KeyError, TypeError, ValueError) as exc:
-        raise StateError(f"state entry for {_key(repo, issue)} is malformed: {exc!r}") from exc
+        raise StateError(f"state entry for {repo} is malformed: {exc!r}") from exc
 
 
-def save_state(path: Path, repo: str, issue: int, state: State) -> None:
-    """Write atomically (temp file + replace) so a crash cannot truncate the state."""
-    data = _read_all(path)
-    data[_key(repo, issue)] = {
-        "baseline_id": state.baseline_id,
-        "handled_ids": sorted(state.handled_ids),
-        "failed_ids": sorted(state.failed_ids),
-    }
+def save_repo_state(path: Path, repo: str, state: RepoState) -> None:
+    """Atomically write one repo's state (temp file + fsync + replace).
+
+    Cursor, requests and counters are in one JSON document, so they are always
+    saved together or not at all.
+    """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    data = _read_all(path)
+    if path.exists() and "version" not in data:
+        backup = path.with_name(path.name + ".v1.bak")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+    data["version"] = STATE_VERSION
+    data.setdefault("repos", {})[repo] = _to_json(state)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
+
+
+def read_legacy_entries(path: Path, repo: str) -> dict[int, tuple[set[int], set[int]]]:
+    """Legacy v1 `repo#issue` entries as {issue: (handled_ids, failed_ids)}. Read-only."""
+    legacy: dict[int, tuple[set[int], set[int]]] = {}
+    prefix = f"{repo}#"
+    for key, entry in _read_all(path).items():
+        if not key.startswith(prefix):
+            continue
+        try:
+            issue = int(key[len(prefix):])
+            handled = {int(i) for i in entry.get("handled_ids", [])}
+            failed = {int(i) for i in entry.get("failed_ids", [])}
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise StateError(f"legacy state entry {key!r} is malformed: {exc!r}") from exc
+        legacy[issue] = (handled, failed)
+    return legacy

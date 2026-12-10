@@ -5,7 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from career_radar.bridge.logic import SYSTEM_PROMPT, Comment, parse_comments
+from career_radar.bridge.logic import SYSTEM_PROMPT, Comment, parse_thread_comments
 
 GH_TIMEOUT_SECONDS = 30
 CLAUDE_TIMEOUT_SECONDS = 300
@@ -52,21 +52,49 @@ def _check_target(repo: str, issue: int) -> None:
         raise ValueError(f"invalid repo/issue: {repo!r} #{issue}")
 
 
-def fetch_comments(repo: str, issue: int) -> list[Comment]:
-    """List all comments on an issue (read-only)."""
+def _ndjson(out: str) -> list[dict]:
+    try:
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+    except json.JSONDecodeError as exc:
+        raise AdapterError(f"unexpected gh output: {exc}") from exc
+
+
+_COMMENT_JQ = ".[] | {id, body, user: .user.login, author_association, html_url, created_at}"
+
+
+def fetch_repo_comments_page(repo: str, page: int) -> list[dict]:
+    """One page (100, newest first) of repository-wide issue comments. Read-only."""
+    _check_target(repo, 1)
+    endpoint = f"repos/{repo}/issues/comments?sort=created&direction=desc&per_page=100&page={int(page)}"
+    out = _run(["gh", "api", endpoint, "--jq", _COMMENT_JQ], input_text=None, timeout=GH_TIMEOUT_SECONDS)
+    return _ndjson(out)
+
+
+def fetch_issue_thread(repo: str, issue: int) -> list[Comment]:
+    """All comments of ONE issue (read-only). The issue body is not included."""
     _check_target(repo, issue)
-    jq = (
-        ".[] | {id, body, user: .user.login, author_association, html_url}"
-    )
     out = _run(
-        ["gh", "api", "--paginate", f"repos/{repo}/issues/{issue}/comments", "--jq", jq],
+        ["gh", "api", "--paginate", f"repos/{repo}/issues/{issue}/comments", "--jq", _COMMENT_JQ],
         input_text=None,
         timeout=GH_TIMEOUT_SECONDS,
     )
     try:
-        return parse_comments(json.loads(line) for line in out.splitlines() if line.strip())
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise AdapterError(f"unexpected gh output: {exc}") from exc
+        return parse_thread_comments(issue, _ndjson(out))
+    except ValueError as exc:
+        raise AdapterError(str(exc)) from exc
+
+
+def fetch_issue_kind(repo: str, issue: int) -> str:
+    """Return "pr" if the number is a pull request, otherwise "issue". Read-only."""
+    _check_target(repo, issue)
+    out = _run(
+        ["gh", "api", f"repos/{repo}/issues/{issue}", "--jq", ".pull_request != null"],
+        input_text=None,
+        timeout=GH_TIMEOUT_SECONDS,
+    ).strip()
+    if out not in ("true", "false"):
+        raise AdapterError(f"unexpected issue metadata: {out[:50]!r}")
+    return "pr" if out == "true" else "issue"
 
 
 def post_comment(repo: str, issue: int, body: str) -> str:

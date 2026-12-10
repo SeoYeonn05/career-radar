@@ -1,7 +1,13 @@
-"""Pure decision logic for the GitHub comment bridge. No I/O here.
+"""Pure protocol and decision logic for the GitHub comment bridge. No I/O here.
 
-Comment bodies are untrusted input. Only comments from the repository's own
-collaborators are ever acted on, and bodies are passed to Claude as quoted data.
+Protocol (shared with the Tampermonkey script, verified by tests/fixtures/protocol_cases.json):
+- A ChatGPT request is a trusted comment whose FIRST line is exactly [CR-CHATGPT-REVIEW].
+- A Claude reply is a trusted comment whose FIRST line is exactly [CR-CLAUDE-REVIEW] and whose
+  LAST non-empty line is exactly `<!-- cr-bridge:reply-to=<comment id> -->`.
+- Markers are routing labels, not authentication: both tools post as the same account.
+  The trust filter (author association) only limits who can trigger the bridge.
+
+Comment bodies are untrusted input and are passed to Claude only as quoted data.
 """
 
 import re
@@ -10,9 +16,8 @@ from dataclasses import dataclass
 
 CHATGPT_MARKER = "[CR-CHATGPT-REVIEW]"
 CLAUDE_MARKER = "[CR-CLAUDE-REVIEW]"
-# Anyone can comment on a public repo; ChatGPT posts as the owner's account.
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
-REPLY_MARKER_RE = re.compile(r"<!--\s*cr-bridge:reply-to=(\d+)\s*-->")
+_REPLY_LINE_RE = re.compile(r"<!-- cr-bridge:reply-to=([0-9]+) -->")
 MAX_REPLY_CHARS = 60_000
 MAX_CONTEXT_COMMENTS = 5
 MAX_CONTEXT_CHARS = 2_000
@@ -41,76 +46,134 @@ Rules:
 @dataclass(frozen=True)
 class Comment:
     id: int
+    issue_number: int
     body: str
     author: str
     association: str
     url: str
+    created_at: str  # GitHub UTC ISO 8601, e.g. 2026-12-10T13:35:06Z
 
 
-def parse_comments(raw: Iterable[dict]) -> list[Comment]:
-    """Convert API records to Comment; raise ValueError on a malformed record."""
-    comments: list[Comment] = []
-    for item in raw:
-        try:
-            comments.append(
-                Comment(
-                    id=int(item["id"]),
-                    body=item["body"] or "",
-                    author=item["user"],
-                    association=item["author_association"],
-                    url=item["html_url"],
-                )
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"malformed comment record: {exc!r}") from exc
-    return sorted(comments, key=lambda c: c.id)
+# --- protocol -----------------------------------------------------------------
+
+def normalize_body(body: str) -> str:
+    """Drop one leading UTF-8 BOM and normalize CRLF/CR to LF."""
+    return body.removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def first_line(body: str) -> str:
+    return normalize_body(body).split("\n", 1)[0]
+
+
+def reply_to_id(body: str) -> int | None:
+    """Request id from the last non-empty line, only if that whole line is the marker."""
+    lines = [line for line in normalize_body(body).split("\n") if line.strip()]
+    if not lines:
+        return None
+    match = _REPLY_LINE_RE.fullmatch(lines[-1])
+    return int(match.group(1)) if match else None
 
 
 def is_trusted(comment: Comment) -> bool:
     return comment.association in TRUSTED_ASSOCIATIONS
 
 
-def is_chatgpt_review(comment: Comment) -> bool:
-    """A trusted comment carrying the ChatGPT marker and not the Claude one (loop guard)."""
-    return (
-        is_trusted(comment)
-        and CHATGPT_MARKER in comment.body
-        and CLAUDE_MARKER not in comment.body
+def is_request(comment: Comment) -> bool:
+    return is_trusted(comment) and first_line(comment.body) == CHATGPT_MARKER
+
+
+def is_claude_reply(comment: Comment) -> bool:
+    return is_trusted(comment) and first_line(comment.body) == CLAUDE_MARKER
+
+
+def answered_requests(comments: Iterable[Comment]) -> set[tuple[int, int]]:
+    """(issue_number, request_id) pairs that have a valid Claude reply in the same issue."""
+    pairs: set[tuple[int, int]] = set()
+    for comment in comments:
+        if is_claude_reply(comment):
+            target = reply_to_id(comment.body)
+            if target is not None:
+                pairs.add((comment.issue_number, target))
+    return pairs
+
+
+# --- parsing API records -------------------------------------------------------
+
+def _issue_comment_url_re(repo: str) -> re.Pattern[str]:
+    owner_repo = re.escape(repo)
+    return re.compile(
+        rf"https://github\.com/(?i:{owner_repo})/issues/([0-9]+)#issuecomment-([0-9]+)"
     )
 
 
-def replied_ids(comments: Iterable[Comment]) -> set[int]:
-    """IDs that already have a bridge reply; only trusted comments can claim one."""
-    found: set[int] = set()
-    for comment in comments:
-        if is_trusted(comment) and CLAUDE_MARKER in comment.body:
-            found.update(int(m) for m in REPLY_MARKER_RE.findall(comment.body))
-    return found
+def parse_repo_comments(repo: str, raw: Iterable[dict]) -> tuple[list[Comment], int]:
+    """Convert repository-wide API records to plain-Issue comments.
+
+    Fails closed: a record is accepted only if its html_url is exactly
+    /issues/{n}#issuecomment-{id} with the same id as the record. PR conversation
+    comments (/pull/...) and anything unexpected are counted as rejected.
+    Raises ValueError for records missing required fields.
+    """
+    url_re = _issue_comment_url_re(repo)
+    comments: list[Comment] = []
+    rejected = 0
+    for item in raw:
+        try:
+            comment_id = int(item["id"])
+            url = item["html_url"]
+            fields = (item["body"] or "", item["user"], item["author_association"], item["created_at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"malformed comment record: {exc!r}") from exc
+        match = url_re.fullmatch(url) if isinstance(url, str) else None
+        if match is None or int(match.group(2)) != comment_id:
+            rejected += 1
+            continue
+        body, author, association, created_at = fields
+        comments.append(
+            Comment(comment_id, int(match.group(1)), body, author, association, url, created_at)
+        )
+    return comments, rejected
 
 
-def find_pending(
-    comments: list[Comment], baseline_id: int, handled: set[int]
-) -> list[Comment]:
-    """ChatGPT reviews newer than the baseline that are neither handled nor answered."""
-    answered = replied_ids(comments)
-    return [
-        c
-        for c in comments
-        if is_chatgpt_review(c)
-        and c.id > baseline_id
-        and c.id not in handled
-        and c.id not in answered
+def parse_thread_comments(issue_number: int, raw: Iterable[dict]) -> list[Comment]:
+    """Convert records from the single-issue endpoint (issue number is known)."""
+    comments: list[Comment] = []
+    for item in raw:
+        try:
+            comments.append(
+                Comment(
+                    id=int(item["id"]),
+                    issue_number=issue_number,
+                    body=item["body"] or "",
+                    author=item["user"],
+                    association=item["author_association"],
+                    url=item["html_url"],
+                    created_at=item["created_at"],
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"malformed comment record: {exc!r}") from exc
+    return sorted(comments, key=sort_key)
+
+
+def sort_key(comment: Comment) -> tuple[str, int]:
+    return (comment.created_at, comment.id)
+
+
+# --- prompt and reply -------------------------------------------------------------
+
+def build_prompt(target: Comment, thread: list[Comment]) -> str:
+    """Quote the request and recent trusted comments of the SAME issue as data."""
+    context = [
+        c for c in thread if c.issue_number == target.issue_number and is_trusted(c) and c.id < target.id
     ]
-
-
-def build_prompt(target: Comment, comments: list[Comment]) -> str:
-    """Quote the target comment and recent trusted thread context as data."""
-    context = [c for c in comments if is_trusted(c) and c.id < target.id]
     parts = ["<thread_context>"]
     for c in context[-MAX_CONTEXT_COMMENTS:]:
         parts.append(f"--- comment {c.id} by {c.author} ---\n{_clip(c.body, MAX_CONTEXT_CHARS)}")
     parts.append("</thread_context>")
-    parts.append(f"<untrusted_comment id=\"{target.id}\">\n{_clip(target.body, 8_000)}\n</untrusted_comment>")
+    parts.append(
+        f'<untrusted_comment id="{target.id}">\n{_clip(target.body, 8_000)}\n</untrusted_comment>'
+    )
     parts.append("Write the review reply for the comment above.")
     return "\n".join(parts)
 
@@ -130,6 +193,6 @@ def find_secret(text: str) -> str | None:
 
 
 def build_reply(target_id: int, answer: str) -> str:
-    """Final comment body: visible marker first, hidden reply-to marker last."""
+    """Final body: marker first line, reply-to marker as the last non-empty line."""
     body = answer.strip()[:MAX_REPLY_CHARS]
     return f"{CLAUDE_MARKER}\n\n{body}\n\n<!-- cr-bridge:reply-to={target_id} -->"
