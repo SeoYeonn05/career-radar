@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 class AlreadyRunningError(Exception):
-    """Another watcher holds the lock for this state file."""
+    """Another watcher already holds the global watcher lock."""
 
 
 # One global lock for every watcher, independent of --state-file, repo or issue.
@@ -23,9 +23,9 @@ DEFAULT_LOCK_PATH = Path.home() / ".career-radar" / "watcher.lock"
 def single_instance(lock_path: Path | None = None) -> Iterator[Path]:
     """Hold an exclusive non-blocking global lock for the with-block.
 
-    shortcut: one watcher at a time on the whole machine (also keeps the shared
-    state file free of concurrent writes); move to per-issue locks when several
-    issues must be watched in parallel.
+    shortcut: one watcher at a time for this user account (the lock lives under
+    ~/.career-radar; it also keeps the shared state file free of concurrent
+    writes); move to per-issue locks when several issues must be watched in parallel.
     """
     lock_path = lock_path or DEFAULT_LOCK_PATH
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
