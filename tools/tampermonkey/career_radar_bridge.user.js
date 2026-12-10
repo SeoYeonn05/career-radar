@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.1.1
+// @version      0.1.2
 // @description  Forwards new marked Claude review comments from Career Radar issues to one selected ChatGPT conversation.
 // @match        https://github.com/SeoYeonn05/career-radar/issues/*
 // @match        https://chatgpt.com/*
@@ -189,25 +189,33 @@
     });
 
     function composer() {
-      return document.querySelector("#prompt-textarea") ||
-        document.querySelector('[data-testid="prompt-textarea"][contenteditable="true"]') ||
-        document.querySelector('div[contenteditable="true"][role="textbox"]') ||
-        document.querySelector('textarea[data-testid="prompt-textarea"]');
+      var selectors = [
+        'div[contenteditable="true"][role="textbox"][aria-label="ChatGPT에게 물어보세요"]',
+        'div[contenteditable="true"][role="textbox"][aria-label="Message ChatGPT"]',
+        '#prompt-textarea',
+        '[data-testid="prompt-textarea"][contenteditable="true"]',
+        'textarea[data-testid="prompt-textarea"]'
+      ];
+      for (var i = 0; i < selectors.length; i++) {
+        var candidates = document.querySelectorAll(selectors[i]);
+        for (var j = 0; j < candidates.length; j++) {
+          var candidate = candidates[j];
+          if (candidate.getClientRects().length && candidate.closest("[data-composer-footer-responsive]")) {
+            return candidate;
+          }
+        }
+      }
+      return null;
     }
 
     function sendButton() {
       var el = composer();
       var footer = el && el.closest("[data-composer-footer-responsive]");
-      if (footer) {
-        return footer.querySelector('button[aria-label="보내기"]') ||
-          footer.querySelector('button[data-testid="send-button"]') ||
-          footer.querySelector('button[aria-label="Send prompt"]') ||
-          footer.querySelector('button[aria-label="Send"]');
-      }
-      return document.querySelector('button[aria-label="보내기"]') ||
-        document.querySelector('button[data-testid="send-button"]') ||
-        document.querySelector('button[aria-label="Send prompt"]') ||
-        document.querySelector('button[aria-label="Send"]');
+      if (!footer) return null;
+      return footer.querySelector('button[aria-label="보내기"]') ||
+        footer.querySelector('button[aria-label="Send"]') ||
+        footer.querySelector('button[data-testid="send-button"]') ||
+        footer.querySelector('button[type="submit"]');
     }
 
     function generating() {
@@ -221,10 +229,12 @@
       if (el instanceof HTMLTextAreaElement) {
         var setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
         setter.call(el, text);
-      } else {
-        el.replaceChildren(document.createTextNode(text));
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+        return;
       }
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      // ChatGPT currently uses a ProseMirror contenteditable. Use the browser editing
+      // command so the editor's internal state receives the insertion as real text input.
+      document.execCommand("insertText", false, text);
     }
 
     function buildPrompt(item) {
@@ -254,12 +264,16 @@
       if (!item) { render(); return; }
 
       var el = composer();
-      var send = sendButton();
-      if (!el || !send) { // A disabled send button is normal while the composer is empty.
-        status.textContent = "요소 진단: 입력창 " + (el ? "발견" : "없음") + " · 전송 버튼 " + (send ? "발견" : "없음");
+      if (!el) {
+        status.textContent = "ChatGPT 입력창을 찾지 못해 대기 중입니다.";
         return;
       }
-      var current = el instanceof HTMLTextAreaElement ? el.value : el.innerText;
+      var send = sendButton();
+      if (!send) {
+        status.textContent = "입력창은 찾았지만 전송 버튼을 찾지 못했습니다.";
+        return;
+      }
+      var current = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
       if (current && current.trim()) {
         status.textContent = "입력창에 작성 중인 내용이 있어 자동 전송을 보류합니다.";
         return;
@@ -272,10 +286,15 @@
       render();
 
       try {
-        setText(el, buildPrompt(item));
-        await new Promise(function (resolve) { setTimeout(resolve, 700); });
+        var outgoing = buildPrompt(item);
+        setText(el, outgoing);
+        await new Promise(function (resolve) { setTimeout(resolve, 900); });
+        var entered = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
+        if (!entered || entered.indexOf("Career Radar 자동 협업 알림") === -1) {
+          throw new Error("ProseMirror 입력창에 메시지를 입력하지 못했습니다.");
+        }
         send = sendButton();
-        if (!send || send.disabled) throw new Error("전송 버튼이 활성화되지 않았습니다.");
+        if (!send || send.disabled) throw new Error("보내기 버튼이 없거나 비활성화 상태입니다.");
         send.click();
 
         await new Promise(function (resolve) { setTimeout(resolve, 1800); });
