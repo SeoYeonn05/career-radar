@@ -246,7 +246,7 @@
 
       var el = composer();
       var send = sendButton();
-      if (!el || !send || send.disabled) {
+      if (!el || !send) { // A disabled send button is normal while the composer is empty.
         status.textContent = "입력창 또는 전송 버튼을 찾지 못해 대기 중입니다.";
         return;
       }
