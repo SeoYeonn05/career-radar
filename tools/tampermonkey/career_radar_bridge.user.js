@@ -237,6 +237,80 @@
     return counts;
   }
 
+  // ---------- read-only queue preview model ----------
+
+  var STATUS_LABELS = { queued: "전달 대기", sending: "처리 중", sent: "전송 완료", needs_attention: "확인 필요" };
+
+  // Only GitHub links are rendered as links.
+  function safeCommentUrl(url) {
+    return typeof url === "string" && /^https:\/\/github\.com\//.test(url) ? url : null;
+  }
+
+  function previewRow(item, status, record, source) {
+    var known = STATUS_LABELS[status] ? status : "needs_attention";
+    return {
+      key: item.key,
+      issue: Number.isInteger(item.issue) ? item.issue : null,
+      commentId: Number.isInteger(item.commentId) ? item.commentId : null,
+      author: item.author || "알 수 없음",
+      createdAt: item.createdAt || null,
+      url: safeCommentUrl(item.url),
+      body: typeof item.body === "string" ? item.body : "",
+      status: known,
+      statusLabel: STATUS_LABELS[known],
+      note: (record && record.note) || "",
+      source: source            // "inbox" | "legacy" (v0.1.x item not migrated yet) | "outbox"
+    };
+  }
+
+  // Pure function of its arguments; it never writes anywhere and does not change its inputs.
+  // The inbox joined with the outbox is the real queue. Items of the old v0.1.x queue that no
+  // side has migrated yet are added (read-only), so the same list is shown before and after migration.
+  function buildPreview(inbox, outbox, legacyQueue) {
+    var rows = [];
+    var covered = {};
+    // Between the monitor's migration (content) and the receiver's (status) an inbox item has no
+    // outbox record yet; its real status is still in the old queue, so show that instead of "queued".
+    var legacyByKey = {};
+    legacyQueue.forEach(function (item) { if (validLegacyItem(item)) legacyByKey[item.key] = item; });
+    inbox.forEach(function (item) {
+      var record = outbox[item.key];
+      var old = legacyByKey[item.key];
+      if (!record && old && old.status && old.status !== "queued") record = { status: old.status, note: old.note };
+      covered[item.key] = true;
+      rows.push(previewRow(item, record ? record.status : "queued", record, "inbox"));
+    });
+    legacyQueue.forEach(function (item, index) {
+      var valid = validLegacyItem(item);
+      var key = valid ? item.key : "legacy-unverified:" + index + ":" + String(item && item.key);
+      if (covered[key]) return;
+      covered[key] = true;
+      var record = outbox[key];
+      var status = record ? record.status : (valid ? (item.status || "queued") : "needs_attention");
+      var shown = valid ? item : (record && record.legacyItem) || item || {};
+      var note = record ? record.note : (valid ? item.note : "마이그레이션 대기: issue 번호 또는 댓글 ID를 확인할 수 없습니다.");
+      rows.push(previewRow(Object.assign({}, shown, { key: key }), status, { note: note }, record ? "outbox" : "legacy"));
+    });
+    Object.keys(outbox).forEach(function (key) {
+      if (covered[key]) return;
+      var record = outbox[key];
+      rows.push(previewRow(Object.assign({}, record.legacyItem || {}, { key: key }), record.status, record, "outbox"));
+    });
+    return rows.sort(function (a, b) {
+      if (!a.createdAt || !b.createdAt) return a.createdAt ? -1 : (b.createdAt ? 1 : 0);
+      return a.createdAt === b.createdAt ? (a.commentId || 0) - (b.commentId || 0) : (a.createdAt < b.createdAt ? -1 : 1);
+    });
+  }
+
+  // `store` only needs get(); there is deliberately no set() on this path.
+  function previewFromStore(store) {
+    return buildPreview(
+      asArray(store.get(INBOX_KEY, [])),
+      asMap(store.get(OUTBOX_KEY, {})),
+      asArray(store.get(LEGACY_QUEUE_KEY, []))
+    );
+  }
+
   // Oldest comment that has no delivery record yet.
   function nextQueued(inbox, outbox) {
     return inbox
@@ -453,6 +527,10 @@
     migrateInbox: migrateInbox,
     migrateOutbox: migrateOutbox,
     summarize: summarize,
+    buildPreview: buildPreview,
+    previewFromStore: previewFromStore,
+    safeCommentUrl: safeCommentUrl,
+    STATUS_LABELS: STATUS_LABELS,
     nextQueued: nextQueued,
     claim: claim,
     finishDelivery: finishDelivery,
@@ -658,6 +736,96 @@
         "마지막 전달: " + (lastSent ? new Date(lastSent.sentAt).toLocaleString() : "기록 없음") + "\n" +
         "대상 경로: " + (GM_getValue(TARGET_KEY, "") || "미지정");
     }
+
+    // ---- preview UI start (read-only: reads storage only; no writes, no claim, no migration) ----
+    var previewOpen = false;
+    var expanded = {};
+    var previewSignature = "";
+    var previewBox = document.createElement("div");
+    previewBox.id = "cr-bridge-preview";
+    previewBox.style.cssText = "display:none;margin-top:8px;max-height:280px;overflow:auto;border-top:1px solid #444;padding-top:6px";
+    p.appendChild(previewBox);
+
+    function formatDate(iso) {
+      if (!iso) return "날짜 없음";
+      var d = new Date(iso);
+      return isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+    }
+
+    function renderPreview(force) {
+      if (!previewOpen) return;
+      var rows = previewFromStore({ get: function (k, d) { return GM_getValue(k, d); } });
+      var signature = JSON.stringify(rows.map(function (r) { return [r.key, r.status, r.note]; })) +
+        JSON.stringify(Object.keys(expanded).filter(function (k) { return expanded[k]; }));
+      if (!force && signature === previewSignature) return;
+      previewSignature = signature;
+      var scrollTop = previewBox.scrollTop;
+      previewBox.textContent = "";
+      var summary = document.createElement("div");
+      summary.style.cssText = "margin-bottom:6px;opacity:.8";
+      summary.textContent = "읽기 전용 미리보기 · " + rows.length + "개 (오래된 순)";
+      previewBox.appendChild(summary);
+      rows.forEach(function (row) {
+        var box = document.createElement("div");
+        box.style.cssText = "margin:0 0 8px;padding:6px;border:1px solid #444;border-radius:8px";
+        var head = document.createElement("div");
+        head.style.cssText = "font-weight:600;overflow-wrap:anywhere";
+        head.textContent = "Issue #" + (row.issue === null ? "?" : row.issue) + " · " + row.author;
+        var meta = document.createElement("div");
+        meta.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
+        meta.textContent = "작성일: " + formatDate(row.createdAt) + "\n상태: " + row.statusLabel +
+          (row.source === "legacy" ? " (이전 버전 항목 · 마이그레이션 대기)" : "") +
+          (row.note ? "\n메모: " + row.note : "");
+        box.appendChild(head);
+        box.appendChild(meta);
+        if (row.url) {
+          var link = document.createElement("a");
+          link.href = row.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "GitHub 댓글 열기";
+          link.style.cssText = "color:#8ab4ff;margin-right:8px";
+          box.appendChild(link);
+        } else {
+          var none = document.createElement("span");
+          none.textContent = "원본 링크 없음 ";
+          box.appendChild(none);
+        }
+        var toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.textContent = expanded[row.key] ? "본문 접기" : "본문 보기";
+        toggle.style.cssText = "padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+        toggle.addEventListener("click", function () {
+          expanded[row.key] = !expanded[row.key];
+          renderPreview(true);
+        });
+        box.appendChild(toggle);
+        if (expanded[row.key]) {
+          var body = document.createElement("pre");
+          body.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;max-height:160px;overflow:auto;font:12px/1.4 ui-monospace,monospace";
+          body.textContent = row.body ? row.body.slice(0, 5000) + (row.body.length > 5000 ? "\n…(이하 생략)" : "") : "(본문 없음)";
+          box.appendChild(body);
+        }
+        previewBox.appendChild(box);
+      });
+      if (!rows.length) {
+        var empty = document.createElement("div");
+        empty.textContent = "대기열이 비어 있습니다.";
+        previewBox.appendChild(empty);
+      }
+      previewBox.scrollTop = scrollTop;
+    }
+
+    button(p, "대기열 미리보기", function (event) {
+      previewOpen = !previewOpen;
+      previewBox.style.display = previewOpen ? "block" : "none";
+      event.target.textContent = previewOpen ? "미리보기 닫기" : "대기열 미리보기";
+      renderPreview(true);
+    });
+    GM_addValueChangeListener(INBOX_KEY, function () { renderPreview(false); });
+    GM_addValueChangeListener(OUTBOX_KEY, function () { renderPreview(false); });
+    window.setInterval(function () { renderPreview(false); }, 5000);
+    // ---- preview UI end ----
 
     button(p, "현재 대화를 수신 대상으로 지정", function () {
       GM_setValue(TARGET_KEY, location.pathname);

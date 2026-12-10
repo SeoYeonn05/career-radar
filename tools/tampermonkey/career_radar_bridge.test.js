@@ -474,3 +474,137 @@ test("only one tab holds the monitor lease at a time, and an expired lease can b
   now += 5000;
   assert.equal(monitor.holdsLease("tab-b", 1000), true);
 });
+
+// ---------- read-only queue preview ----------
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    Object.values(value).forEach(deepFreeze);
+  }
+  return value;
+}
+
+const previewItem = (n, over = {}) => ({
+  key: `3:${n}`, repo: FULL, issue: 3, commentId: n, author: "owner", createdAt: iso(n),
+  url: `https://github.com/${FULL}/issues/3#issuecomment-${n}`, body: `body ${n}`, ...over,
+});
+
+test("preview joins inbox and outbox into the real status of every item, oldest first", () => {
+  const inbox = [previewItem(4), previewItem(1), previewItem(2), previewItem(3)];
+  const outbox = {
+    "3:2": { status: "sending", owner: "r" },
+    "3:3": { status: "sent", sentAt: "2026-12-10T12:00:00Z" },
+    "3:4": { status: "needs_attention", note: "check the chat" },
+  };
+  const rows = core.buildPreview(inbox, outbox, []);
+  assert.deepEqual(rows.map((r) => [r.commentId, r.status, r.statusLabel]), [
+    [1, "queued", "전달 대기"], [2, "sending", "처리 중"], [3, "sent", "전송 완료"], [4, "needs_attention", "확인 필요"],
+  ]);
+  const first = rows[0];
+  assert.equal(first.issue, 3);
+  assert.equal(first.author, "owner");
+  assert.equal(first.createdAt, iso(1));
+  assert.equal(first.url, `https://github.com/${FULL}/issues/3#issuecomment-1`);
+  assert.equal(first.body, "body 1");
+  assert.equal(rows[3].note, "check the chat");
+});
+
+const legacyPreviewQueue = () => [
+  { key: "5:101", issue: 5, commentId: 101, author: "owner", status: "queued", body: "legacy waiting", createdAt: iso(101), url: `https://github.com/${FULL}/issues/5#issuecomment-101` },
+  { key: "5:100", issue: 5, commentId: 100, author: "owner", status: "sent", sentAt: "2026-12-10T00:00:00.000Z", body: "legacy sent", createdAt: iso(100), url: `https://github.com/${FULL}/issues/5#issuecomment-100` },
+  { key: "broken", status: "queued", body: "no ids" },
+  { key: "5:104", issue: 5, commentId: 104, author: "owner", status: "sending", attemptedAt: "2026-12-10T23:59:00.000Z", body: "mid-send", createdAt: iso(104) },
+];
+
+const shape = (rows) => rows.map((r) => [r.key, r.status, r.body, r.author, r.issue]);
+
+test("old v0.1.x items are shown before migration and the same list is shown after it", async () => {
+  const gh = makeGithub();
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacyPreviewQueue() });
+  const before = core.previewFromStore(store);
+  assert.deepEqual(before.map((r) => r.status).sort(), ["needs_attention", "queued", "sending", "sent"]);
+  assert.equal(before.filter((r) => r.source === "legacy").length, 4);
+  assert.ok(before.find((r) => r.key === "5:101").body === "legacy waiting");
+
+  await monitorFor(gh, store).pollOnce();               // monitor tab migrates content
+  const afterMonitor = core.previewFromStore(store);
+  core.migrateOutbox(store);                             // receiver tab migrates status
+  const afterBoth = core.previewFromStore(store);
+  const byKey = (rows) => Object.fromEntries(rows.map((r) => [r.key, r.status]));
+  assert.deepEqual(byKey(afterMonitor), byKey(before));
+  assert.deepEqual(byKey(afterBoth), byKey(before));
+  assert.equal(afterBoth.length, before.length);          // no duplicates after migration
+  assert.deepEqual(shape(afterBoth).filter((r) => r[0] !== "legacy-unverified:2:broken"), shape(before).filter((r) => r[0] !== "legacy-unverified:2:broken"));
+});
+
+test("unverifiable migrated items stay visible as needs_attention", () => {
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacyPreviewQueue() });
+  core.migrateOutbox(store);
+  const rows = core.previewFromStore(store);
+  const unverified = rows.filter((r) => r.key.startsWith("legacy-unverified:"));
+  assert.equal(unverified.length, 1);
+  assert.equal(unverified[0].status, "needs_attention");
+  assert.ok(unverified[0].note.length > 0);
+  assert.equal(unverified[0].issue, null);
+  assert.equal(unverified[0].author, "알 수 없음");
+});
+
+test("preview never mutates its inputs", () => {
+  const inbox = deepFreeze([previewItem(1), previewItem(2)]);
+  const outbox = deepFreeze({ "3:2": { status: "sent", sentAt: "2026-12-10T00:00:00Z" }, orphan: { status: "needs_attention", legacyItem: { issue: 9 } } });
+  const legacy = deepFreeze(legacyPreviewQueue());
+  const rows = core.buildPreview(inbox, outbox, legacy);      // strict mode throws on any write to frozen data
+  assert.ok(rows.length >= 5);
+});
+
+test("preview reads storage without ever writing, claiming or migrating", () => {
+  const raw = {
+    [core.keys.INBOX_KEY]: [previewItem(1), previewItem(2)],
+    [core.keys.OUTBOX_KEY]: { "3:2": { status: "sending", owner: "r", attemptedAt: "2026-12-10T00:00:00Z" } },
+    [core.keys.LEGACY_QUEUE_KEY]: legacyPreviewQueue(),
+    [TARGET_KEY]: "/c/selected",
+  };
+  const snapshot = JSON.stringify(raw);
+  const store = {
+    reads: [],
+    get(k, d) { this.reads.push(k); return k in raw ? structuredClone(raw[k]) : d; },
+    set() { throw new Error("preview must not write"); },
+  };
+  const rows = core.previewFromStore(store);
+  assert.ok(rows.length > 0);
+  assert.ok(store.reads.every((k) => [core.keys.INBOX_KEY, core.keys.OUTBOX_KEY, core.keys.LEGACY_QUEUE_KEY].includes(k)));
+  assert.equal(JSON.stringify(raw), snapshot);
+  // the item the receiver would send next is still unclaimed and still queued
+  assert.equal(core.nextQueued(raw[core.keys.INBOX_KEY], raw[core.keys.OUTBOX_KEY]).key, "3:1");
+});
+
+test("only GitHub links are rendered as links", () => {
+  assert.equal(core.safeCommentUrl(`https://github.com/${FULL}/issues/3#issuecomment-1`), `https://github.com/${FULL}/issues/3#issuecomment-1`);
+  for (const bad of ["javascript:alert(1)", "http://github.com/x", "https://evil.example/https://github.com/", "//github.com/x", "", null, undefined, 5]) {
+    assert.equal(core.safeCommentUrl(bad), null);
+  }
+  const rows = core.buildPreview([previewItem(1, { url: "javascript:alert(1)" })], {}, []);
+  assert.equal(rows[0].url, null);
+});
+
+test("an unknown stored status is shown as needs_attention, never as queued", () => {
+  const rows = core.buildPreview([previewItem(1)], { "3:1": { status: "weird" } }, []);
+  assert.equal(rows[0].status, "needs_attention");
+});
+
+test("outbox-only records (inbox entry already pruned) are still listed", () => {
+  const rows = core.buildPreview([], { "3:9": { status: "sent", sentAt: "2026-12-10T00:00:00Z" } }, []);
+  assert.deepEqual(rows.map((r) => [r.key, r.status]), [["3:9", "sent"]]);
+});
+
+test("the preview UI code path has no write, claim or migration calls", () => {
+  const source = fs.readFileSync(path.join(__dirname, "career_radar_bridge.user.js"), "utf8");
+  const start = source.indexOf("// ---- preview UI start");
+  const end = source.indexOf("// ---- preview UI end ----");
+  assert.ok(start > 0 && end > start, "preview markers present");
+  const block = source.slice(start, end);
+  for (const forbidden of ["GM_setValue", ".set(", "claim(", "finishDelivery", "migrate", "reapStale", "pruneOutbox", "drain(", "housekeeping", "TARGET_KEY", "innerHTML"]) {
+    assert.equal(block.includes(forbidden), false, `preview block must not contain ${forbidden}`);
+  }
+});
