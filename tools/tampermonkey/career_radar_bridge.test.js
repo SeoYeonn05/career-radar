@@ -608,3 +608,115 @@ test("the preview UI code path has no write, claim or migration calls", () => {
     assert.equal(block.includes(forbidden), false, `preview block must not contain ${forbidden}`);
   }
 });
+
+// ---------- one status function for counts, lists and "what to send next" ----------
+
+const counts = (s) => [s.queued, s.sending, s.sent, s.needs_attention];
+const legacyItem = (n, status, extra = {}) => ({
+  key: `5:${n}`, issue: 5, commentId: n, author: "owner", createdAt: iso(n), body: `b${n}`, status,
+  url: `https://github.com/${FULL}/issues/5#issuecomment-${n}`, ...extra,
+});
+
+test("a legacy sent item is counted as sent, not queued, before any outbox migration", () => {
+  const legacy = [legacyItem(1, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }), legacyItem(2, "queued")];
+  const summary = core.summarize([], {}, legacy);                       // nothing migrated at all
+  assert.deepEqual(counts(summary), [1, 0, 1, 0]);
+  assert.equal(summary.lastSentAt, "2026-12-10T00:00:00.000Z");
+  // monitor migrated the content, receiver has not migrated the status yet
+  const inbox = legacy.map((l) => ({ key: l.key, issue: l.issue, commentId: l.commentId, createdAt: l.createdAt, author: "owner", body: l.body }));
+  assert.deepEqual(counts(core.summarize(inbox, {}, legacy)), [1, 0, 1, 0]);
+});
+
+test("a legacy queued item is counted as queued", () => {
+  assert.deepEqual(counts(core.summarize([], {}, [legacyItem(1, "queued")])), [1, 0, 0, 0]);
+});
+
+test("the outbox status wins over the legacy status", () => {
+  const legacy = [legacyItem(1, "queued"), legacyItem(2, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }), legacyItem(3, "sent", { sentAt: "2026-12-10T00:00:00.000Z" })];
+  const inbox = legacy.map((l) => ({ key: l.key, issue: 5, commentId: l.commentId, createdAt: l.createdAt }));
+  const outbox = {
+    "5:1": { status: "sent", sentAt: "2026-12-11T00:00:00.000Z" },    // legacy said queued
+    "5:2": { status: "needs_attention", note: "re-check" },           // legacy said sent
+    "5:3": { status: "sending", owner: "r", attemptedAt: "2026-12-11T00:00:00Z" },
+  };
+  const byKey = Object.fromEntries(core.effectiveQueue(inbox, outbox, legacy).map((e) => [e.key, e.status]));
+  assert.deepEqual(byKey, { "5:1": "sent", "5:2": "needs_attention", "5:3": "sending" });
+  assert.deepEqual(counts(core.summarize(inbox, outbox, legacy)), [0, 1, 1, 1]);
+});
+
+test("every item is counted exactly once at every stage of the migration", async () => {
+  const legacy = [
+    legacyItem(1, "queued"), legacyItem(2, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }),
+    legacyItem(3, "sending", { attemptedAt: "2026-12-10T23:59:00.000Z" }), legacyItem(4, "needs_attention"),
+    { key: "broken", status: "queued", body: "no ids" },
+  ];
+  const store = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacy });
+  const read = () => counts(core.summarize(inboxOf(store), outboxOf(store), store.get(core.keys.LEGACY_QUEUE_KEY, [])));
+  const expected = [1, 1, 1, 2];
+  assert.deepEqual(read(), expected);                                   // nothing migrated
+  await monitorFor(makeGithub(), store).pollOnce();
+  assert.deepEqual(read(), expected);                                   // monitor side migrated
+  core.migrateOutbox(store);
+  assert.deepEqual(read(), expected);                                   // both migrated
+  assert.equal(core.effectiveQueue(inboxOf(store), outboxOf(store), legacy).length, 5);
+
+  const other = makeStore({ [core.keys.LEGACY_QUEUE_KEY]: legacy });
+  core.migrateOutbox(other);                                            // receiver side only
+  assert.deepEqual(counts(core.summarize(inboxOf(other), outboxOf(other), legacy)), expected);
+});
+
+test("the counts do not depend on the selected conversation and nothing is written to compute them", () => {
+  const legacy = [legacyItem(1, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }), legacyItem(2, "queued")];
+  const raw = { [core.keys.LEGACY_QUEUE_KEY]: legacy };
+  const view = (target) => {
+    const data = { ...raw, [TARGET_KEY]: target };
+    const store = { get: (k, d) => (k in data ? structuredClone(data[k]) : d), set() { throw new Error("must not write"); } };
+    return counts(core.summarize(store.get(core.keys.INBOX_KEY, []), store.get(core.keys.OUTBOX_KEY, {}), store.get(core.keys.LEGACY_QUEUE_KEY, [])));
+  };
+  assert.deepEqual(view(""), [1, 0, 1, 0]);                             // no receiving conversation
+  assert.deepEqual(view("/c/selected"), [1, 0, 1, 0]);
+});
+
+test("the status function does not modify its inputs", () => {
+  const legacy = deepFreeze([legacyItem(1, "sent"), legacyItem(2, "queued"), { key: "broken", status: "queued" }]);
+  const inbox = deepFreeze([{ key: "5:2", issue: 5, commentId: 2, createdAt: iso(2) }]);
+  const outbox = deepFreeze({ "5:9": { status: "sent", sentAt: "2026-12-10T00:00:00Z" } });
+  assert.equal(core.effectiveQueue(inbox, outbox, legacy).length, 4);   // strict mode throws on any write
+  core.summarize(inbox, outbox, legacy);
+  core.nextQueued(inbox, outbox, legacy);
+});
+
+test("an item the old queue recorded as sent is never chosen to be sent again", () => {
+  const legacy = [legacyItem(1, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }), legacyItem(2, "queued")];
+  const inbox = legacy.map((l) => ({ key: l.key, issue: 5, commentId: l.commentId, createdAt: l.createdAt, author: "owner", body: l.body }));
+  assert.equal(core.nextQueued(inbox, {}, legacy).key, "5:2");           // no outbox record yet for 5:1
+  assert.equal(core.nextQueued(inbox.slice(0, 1), {}, legacy), null);
+});
+
+test("the panel summary code reads storage only: no writes, migration or claim", () => {
+  const source = fs.readFileSync(path.join(__dirname, "career_radar_bridge.user.js"), "utf8");
+  const start = source.indexOf("    function render() {");
+  const end = source.indexOf('    button(p, "현재 대화를');
+  assert.ok(start > 0 && end > start);
+  const block = source.slice(start, end).replace(/\/\/.*$/gm, "");
+  assert.ok(block.includes("summarize("));
+  for (const forbidden of ["GM_setValue", "store.set", ".set(", "migrate", "claim(", "reapStale", "housekeeping", "drain("]) {
+    assert.equal(block.includes(forbidden), false, `render() must not contain ${forbidden}`);
+  }
+});
+
+test("preview rows and the top numbers always agree, at every migration stage", () => {
+  const legacy = [
+    legacyItem(1, "queued"), legacyItem(2, "sent", { sentAt: "2026-12-10T00:00:00.000Z" }),
+    legacyItem(3, "sending"), legacyItem(4, "needs_attention"), { key: "broken", status: "queued" },
+  ];
+  const inbox = legacy.slice(0, 3).map((l) => ({ key: l.key, issue: 5, commentId: l.commentId, createdAt: l.createdAt, author: "owner", body: l.body }));
+  const outbox = { "5:1": { status: "sent", sentAt: "2026-12-11T00:00:00.000Z" }, "9:9": { status: "sent", sentAt: "2026-12-09T00:00:00.000Z" } };
+  for (const [i, o, l] of [[[], {}, legacy], [inbox, {}, legacy], [inbox, outbox, legacy], [inbox, outbox, []]]) {
+    const rows = core.buildPreview(i, o, l);
+    const summary = core.summarize(i, o, l);
+    const fromRows = (st) => rows.filter((r) => r.status === st).length;
+    assert.deepEqual([fromRows("queued"), fromRows("sending"), fromRows("sent"), fromRows("needs_attention")], counts(summary));
+    assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);   // no double counting
+  }
+});
