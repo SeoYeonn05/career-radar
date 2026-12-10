@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.1.3
+// @version      0.1.4
 // @description  Forwards new marked Claude review comments from Career Radar issues to one selected ChatGPT conversation.
 // @match        https://github.com/SeoYeonn05/career-radar/issues/*
 // @match        https://chatgpt.com/*
@@ -173,9 +173,30 @@
     function render() {
       var q = GM_getValue(QUEUE_KEY, []);
       if (!Array.isArray(q)) q = [];
-      var pending = q.filter(function (x) { return x.status === "queued"; }).length;
-      connection.textContent = selected() ? "수신 대상 연결됨" : "이 대화는 수신 대상이 아닙니다.";
-      details.textContent = "전달 대기: " + pending + "개\n대상 경로: " + (GM_getValue(TARGET_KEY, "") || "미지정");
+
+      function count(state) {
+        return q.filter(function (x) { return x.status === state; }).length;
+      }
+
+      var pending = count("queued");
+      var sending = count("sending");
+      var sent = count("sent");
+      var attention = count("needs_attention");
+      var lastSent = q
+        .filter(function (x) { return x.status === "sent" && x.sentAt; })
+        .sort(function (a, b) { return String(b.sentAt).localeCompare(String(a.sentAt)); })[0];
+
+      connection.textContent = selected()
+        ? "수신 대상 연결됨"
+        : "이 대화는 수신 대상이 아닙니다.";
+
+      details.textContent =
+        "전달 대기: " + pending + "개\n" +
+        "전송 완료: " + sent + "개\n" +
+        "처리 중: " + sending + "개\n" +
+        "확인 필요: " + attention + "개\n" +
+        "마지막 전달: " + (lastSent ? new Date(lastSent.sentAt).toLocaleString() : "기록 없음") + "\n" +
+        "대상 경로: " + (GM_getValue(TARGET_KEY, "") || "미지정");
     }
 
     button(p, "현재 대화를 수신 대상으로 지정", function () {
