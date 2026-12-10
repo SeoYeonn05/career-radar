@@ -1,0 +1,23 @@
+{
+  "job_seeker": {
+    "education": "",
+    "experience_level": "신입 지원 가능",
+    "preferred_employment_types": ["인턴", "신입 정규직"]
+  },
+  "preferred_industries": [
+    "금융", "증권", "카드", "게임", "화장품", "뷰티", "방산", "제조"
+  ],
+  "expanded_industries": ["IT", "플랫폼", "전자상거래", "서비스", "교육", "유통", "기타"],
+  "preferred_jobs": [
+    "인증사업관리", "사업기획", "사업관리", "서비스기획", "IT기획", "데이터분석", "사업운영", "프로젝트관리"
+  ],
+  "experience_keywords": [],
+  "company_preferences": {
+    "large_enterprise": true,
+    "mid_sized_company": true,
+    "small_company": true,
+    "startup": true,
+    "small_company_selection": "성장 가능성과 직무 적합성을 평가한 후 추천"
+  },
+  "exclude_conditions": ["필수 자격 미충족", "지원 불가능한 경력 조건"]
+}

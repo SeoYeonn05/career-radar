@@ -1,0 +1,26 @@
+{
+  "project_name": "Career Radar",
+  "version": "1.0.0",
+  "search": {
+    "frequency": "daily",
+    "employment_types": ["인턴", "신입 정규직"],
+    "priority_industries": "preferred_industries",
+    "expanded_industries": "expanded_industries",
+    "company_sizes": ["대기업", "중견기업", "선별된 중소기업", "선별된 스타트업"],
+    "deduplicate": true,
+    "include_closed_jobs": false
+  },
+  "analysis": {
+    "use_ai": true,
+    "minimum_recommendation_score": 70,
+    "require_eligibility_check": true
+  },
+  "storage": {
+    "database": "data/career_radar.db",
+    "notion_enabled": false
+  },
+  "notification": {
+    "enabled": false,
+    "daily_summary": true
+  }
+}

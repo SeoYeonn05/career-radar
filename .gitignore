@@ -1,0 +1,28 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and local personal configuration
+.env
+.env.*
+!.env.example
+secrets/
+config/profile.json
+
+# Local database and generated data
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
