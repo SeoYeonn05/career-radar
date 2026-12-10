@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.1.2
+// @version      0.1.3
 // @description  Forwards new marked Claude review comments from Career Radar issues to one selected ChatGPT conversation.
 // @match        https://github.com/SeoYeonn05/career-radar/issues/*
 // @match        https://chatgpt.com/*
@@ -161,10 +161,10 @@
   // ChatGPT: only send to the conversation explicitly selected by the user.
   function startChatGPTReceiver() {
     var p = panel("cr-bridge-chatgpt-panel", "Career Radar · ChatGPT receiver");
-    var status = line(p, "cr-bridge-chatgpt-status", "");
+    var connection = line(p, "cr-bridge-chatgpt-connection", "");
+    var status = line(p, "cr-bridge-chatgpt-status", "자동 전달 준비 중");
     var details = line(p, "cr-bridge-chatgpt-details", "");
     var busy = false;
-    var instance = String(Date.now()) + Math.random();
 
     function selected() {
       return GM_getValue(TARGET_KEY, "") === location.pathname;
@@ -174,12 +174,13 @@
       var q = GM_getValue(QUEUE_KEY, []);
       if (!Array.isArray(q)) q = [];
       var pending = q.filter(function (x) { return x.status === "queued"; }).length;
-      status.textContent = selected() ? "이 대화가 수신 대상으로 지정됨" : "이 대화는 수신 대상이 아닙니다.";
+      connection.textContent = selected() ? "수신 대상 연결됨" : "이 대화는 수신 대상이 아닙니다.";
       details.textContent = "전달 대기: " + pending + "개\n대상 경로: " + (GM_getValue(TARGET_KEY, "") || "미지정");
     }
 
     button(p, "현재 대화를 수신 대상으로 지정", function () {
       GM_setValue(TARGET_KEY, location.pathname);
+      status.textContent = "현재 대화를 수신 대상으로 지정했습니다.";
       render();
       drain();
     });
@@ -258,24 +259,21 @@
 
     async function drain() {
       if (busy || !selected() || generating()) return;
+
       var q = GM_getValue(QUEUE_KEY, []);
       if (!Array.isArray(q)) return;
       var item = q.find(function (x) { return x.status === "queued"; });
-      if (!item) { render(); return; }
+      if (!item) return;
 
       var el = composer();
       if (!el) {
         status.textContent = "ChatGPT 입력창을 찾지 못해 대기 중입니다.";
         return;
       }
-      var send = sendButton();
-      if (!send) {
-        status.textContent = "입력창은 찾았지만 전송 버튼을 찾지 못했습니다.";
-        return;
-      }
+
       var current = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
       if (current && current.trim()) {
-        status.textContent = "입력창에 작성 중인 내용이 있어 자동 전송을 보류합니다.";
+        status.textContent = "입력창에 작성 중인 내용이 있어 자동 전송을 보류합니다. 입력 내용을 비운 뒤 다시 확인해 주세요.";
         return;
       }
 
@@ -284,35 +282,55 @@
       item.attemptedAt = new Date().toISOString();
       GM_setValue(QUEUE_KEY, q);
       render();
+      status.textContent = "댓글 #" + item.commentId + "을 ChatGPT 입력창에 준비하는 중입니다.";
 
       try {
         var outgoing = buildPrompt(item);
         setText(el, outgoing);
         await new Promise(function (resolve) { setTimeout(resolve, 900); });
+
         var entered = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
         if (!entered || entered.indexOf("Career Radar 자동 협업 알림") === -1) {
           throw new Error("ProseMirror 입력창에 메시지를 입력하지 못했습니다.");
         }
-        send = sendButton();
-        if (!send || send.disabled) throw new Error("보내기 버튼이 없거나 비활성화 상태입니다.");
+
+        // The localized send button only appears after text has been entered.
+        var send = sendButton();
+        if (!send) {
+          throw new Error("메시지는 입력됐지만 보내기 버튼을 찾지 못했습니다. 입력창의 내용을 지우지 말고 수동 전송 여부를 확인해 주세요.");
+        }
+        if (send.disabled) {
+          throw new Error("보내기 버튼이 비활성화 상태입니다. 메시지 입력 내용을 확인해 주세요.");
+        }
+
+        status.textContent = "댓글 #" + item.commentId + " 자동 전송 중입니다.";
         send.click();
 
-        await new Promise(function (resolve) { setTimeout(resolve, 1800); });
-        var after = el instanceof HTMLTextAreaElement ? el.value : el.innerText;
+        await new Promise(function (resolve) { setTimeout(resolve, 2200); });
+        var after = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || el.textContent);
         var latest = GM_getValue(QUEUE_KEY, []);
         var row = latest.find(function (x) { return x.key === item.key; });
+
         if (row) {
-          row.status = (!after || !after.trim()) ? "sent" : "needs_attention";
-          row.sentAt = row.status === "sent" ? new Date().toISOString() : null;
+          if (!after || !after.trim()) {
+            row.status = "sent";
+            row.sentAt = new Date().toISOString();
+            status.textContent = "댓글 #" + item.commentId + " ChatGPT 전달 완료";
+          } else {
+            row.status = "needs_attention";
+            row.note = "전송 후 입력창이 비워지지 않았습니다. 자동 재전송하지 않습니다.";
+            status.textContent = "전송 여부 확인 필요 · 중복 방지를 위해 자동 재전송하지 않습니다.";
+          }
           GM_setValue(QUEUE_KEY, latest);
         }
-        status.textContent = row && row.status === "sent"
-          ? "댓글 #" + item.commentId + " 전달 완료"
-          : "전송 여부 확인 필요 · 중복 방지를 위해 자동 재전송하지 않습니다.";
       } catch (e) {
         var latestQ = GM_getValue(QUEUE_KEY, []);
         var failed = latestQ.find(function (x) { return x.key === item.key; });
-        if (failed) { failed.status = "needs_attention"; failed.note = e.message; GM_setValue(QUEUE_KEY, latestQ); }
+        if (failed) {
+          failed.status = "needs_attention";
+          failed.note = e.message;
+          GM_setValue(QUEUE_KEY, latestQ);
+        }
         status.textContent = "전송 확인 필요: " + e.message;
       } finally {
         busy = false;
