@@ -36,5 +36,6 @@ Polls an issue for `[CR-CHATGPT-REVIEW]` comments and answers them with Claude C
 
 - Options: `--interval SECONDS` (default 30, minimum 5), `--once`, `--repo`, `--issue`, `--state-file`.
 - The first run only records a baseline; existing comments are never answered retroactively. State lives in `~/.career-radar/bridge-state.json` (outside the repo).
+- Only one watcher can run per state file (`flock` on `~/.career-radar/bridge-state.lock`, held for the whole run including `--once`). A second one exits with code 3. The lock is released automatically when the process ends, even after a crash.
 - Logs go to the terminal (stderr). Redirect with `2>> bridge.log` if you want a file.
 - Only comments from the repo owner/members/collaborators are processed (the repo is public). A comment that fails is recorded in `failed_ids` and not retried; remove the id from the state file to retry.

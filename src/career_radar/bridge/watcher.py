@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from career_radar.bridge import adapters, logic
+from career_radar.bridge.lock import AlreadyRunningError, single_instance
 from career_radar.bridge.logic import Comment
 from career_radar.bridge.state import DEFAULT_STATE_PATH, State, StateError, load_state, save_state
 
@@ -111,10 +112,15 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        run(args.repo, args.issue, args.interval, args.execute, args.once, args.state_file)
+        # Held for the whole run, including --once, before any GitHub or Claude call.
+        with single_instance(args.state_file):
+            run(args.repo, args.issue, args.interval, args.execute, args.once, args.state_file)
     except KeyboardInterrupt:
         logger.info("Stopped by user")
         return 130
+    except AlreadyRunningError as exc:
+        logger.error("%s", exc)
+        return 3
     except (StateError, ValueError) as exc:
         logger.error("%s", exc)
         return 2

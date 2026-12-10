@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from career_radar.bridge import adapters, logic
+from career_radar.bridge import adapters, logic, watcher
+from career_radar.bridge.lock import AlreadyRunningError, lock_path_for, single_instance
 from career_radar.bridge.logic import Comment
 from career_radar.bridge.state import State, StateError, load_state, save_state
 from career_radar.bridge.watcher import process
@@ -219,3 +220,60 @@ def test_nonzero_exit_raises_adapter_error(monkeypatch: pytest.MonkeyPatch) -> N
 def test_invalid_repo_rejected() -> None:
     with pytest.raises(ValueError):
         adapters.fetch_comments("bad repo; rm -rf", 1)
+
+
+# --- single-instance lock ---------------------------------------------------------
+
+
+def test_second_watcher_is_rejected_while_first_holds_lock(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    with single_instance(state) as lock_path:
+        assert lock_path == lock_path_for(state) != state
+        with pytest.raises(AlreadyRunningError, match="already running"):
+            with single_instance(state):
+                pass
+
+
+def test_lock_is_released_after_exit_and_after_error(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    with pytest.raises(RuntimeError):
+        with single_instance(state):
+            raise RuntimeError("crash inside watcher")
+    with single_instance(state):  # not blocked by the stale lock file
+        pass
+
+
+def test_main_exits_3_without_any_external_call_when_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("external call made while another watcher holds the lock")
+
+    monkeypatch.setattr(adapters, "fetch_comments", forbidden)
+    monkeypatch.setattr(adapters, "ask_claude", forbidden)
+    monkeypatch.setattr(adapters, "post_comment", forbidden)
+    state = tmp_path / "state.json"
+    with single_instance(state):
+        assert watcher.main(["--once", "--state-file", str(state)]) == 3
+        assert watcher.main(["--once", "--execute", "--state-file", str(state)]) == 3
+
+
+def test_main_holds_lock_during_once_run_and_releases_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state.json"
+    seen: list[bool] = []
+
+    def fake_fetch(repo: str, issue: int) -> list[Comment]:
+        try:
+            with single_instance(state):
+                seen.append(False)  # we could take the lock: main did not hold it
+        except AlreadyRunningError:
+            seen.append(True)
+        return []
+
+    monkeypatch.setattr(adapters, "fetch_comments", fake_fetch)
+    assert watcher.main(["--once", "--state-file", str(state)]) == 0
+    assert seen == [True]
+    with single_instance(state):
+        pass
