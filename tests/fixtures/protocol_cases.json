@@ -1,0 +1,168 @@
+{
+ "_doc": "Shared by Python (tests/test_bridge.py) and the Tampermonkey tests. role: request=ChatGPT marker on first line, reply=Claude marker on first line.",
+ "first_line": [
+  {
+   "name": "exact chatgpt",
+   "body": "[CR-CHATGPT-REVIEW]\nhello",
+   "request": true,
+   "reply": false
+  },
+  {
+   "name": "exact claude",
+   "body": "[CR-CLAUDE-REVIEW]\nhello\n<!-- cr-bridge:reply-to=1 -->",
+   "request": false,
+   "reply": true
+  },
+  {
+   "name": "marker only, no newline",
+   "body": "[CR-CHATGPT-REVIEW]",
+   "request": true,
+   "reply": false
+  },
+  {
+   "name": "BOM then marker",
+   "body": "﻿[CR-CHATGPT-REVIEW]\nx",
+   "request": true,
+   "reply": false
+  },
+  {
+   "name": "CRLF",
+   "body": "[CR-CHATGPT-REVIEW]\r\nx",
+   "request": true,
+   "reply": false
+  },
+  {
+   "name": "CR only",
+   "body": "[CR-CHATGPT-REVIEW]\rx",
+   "request": true,
+   "reply": false
+  },
+  {
+   "name": "leading space",
+   "body": " [CR-CHATGPT-REVIEW]\nx",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "trailing space",
+   "body": "[CR-CHATGPT-REVIEW] \nx",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "leading blank line",
+   "body": "\n[CR-CHATGPT-REVIEW]",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "marker mid-body",
+   "body": "intro\n[CR-CHATGPT-REVIEW]",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "marker in quote",
+   "body": "> [CR-CHATGPT-REVIEW]\nx",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "marker in code fence",
+   "body": "```\n[CR-CHATGPT-REVIEW]\n```",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "marker with suffix",
+   "body": "[CR-CHATGPT-REVIEW] please",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "lowercase marker",
+   "body": "[cr-chatgpt-review]",
+   "request": false,
+   "reply": false
+  },
+  {
+   "name": "claude reply that mentions chatgpt marker",
+   "body": "[CR-CLAUDE-REVIEW]\nquoting [CR-CHATGPT-REVIEW]\n<!-- cr-bridge:reply-to=5 -->",
+   "request": false,
+   "reply": true
+  },
+  {
+   "name": "empty body",
+   "body": "",
+   "request": false,
+   "reply": false
+  }
+ ],
+ "reply_to": [
+  {
+   "name": "valid last line",
+   "body": "[CR-CLAUDE-REVIEW]\nx\n<!-- cr-bridge:reply-to=42 -->",
+   "id": 42
+  },
+  {
+   "name": "trailing blank lines",
+   "body": "[CR-CLAUDE-REVIEW]\nx\n<!-- cr-bridge:reply-to=42 -->\n\n\n",
+   "id": 42
+  },
+  {
+   "name": "trailing whitespace-only line",
+   "body": "[CR-CLAUDE-REVIEW]\nx\n<!-- cr-bridge:reply-to=42 -->\n   \n",
+   "id": 42
+  },
+  {
+   "name": "CRLF endings",
+   "body": "[CR-CLAUDE-REVIEW]\r\nx\r\n<!-- cr-bridge:reply-to=42 -->\r\n",
+   "id": 42
+  },
+  {
+   "name": "quoted in the middle",
+   "body": "[CR-CLAUDE-REVIEW]\n<!-- cr-bridge:reply-to=42 -->\nmore text",
+   "id": null
+  },
+  {
+   "name": "followed by text",
+   "body": "[CR-CLAUDE-REVIEW]\n<!-- cr-bridge:reply-to=42 -->\nbye",
+   "id": null
+  },
+  {
+   "name": "leading space on line",
+   "body": "[CR-CLAUDE-REVIEW]\n <!-- cr-bridge:reply-to=42 -->",
+   "id": null
+  },
+  {
+   "name": "trailing space on line",
+   "body": "[CR-CLAUDE-REVIEW]\n<!-- cr-bridge:reply-to=42 --> ",
+   "id": null
+  },
+  {
+   "name": "extra text on same line",
+   "body": "[CR-CLAUDE-REVIEW]\nsee <!-- cr-bridge:reply-to=42 -->",
+   "id": null
+  },
+  {
+   "name": "non numeric id",
+   "body": "[CR-CLAUDE-REVIEW]\n<!-- cr-bridge:reply-to=abc -->",
+   "id": null
+  },
+  {
+   "name": "extra inner spaces",
+   "body": "[CR-CLAUDE-REVIEW]\n<!--  cr-bridge:reply-to=42  -->",
+   "id": null
+  },
+  {
+   "name": "in code fence only",
+   "body": "[CR-CLAUDE-REVIEW]\n```\n<!-- cr-bridge:reply-to=42 -->\n```",
+   "id": null
+  },
+  {
+   "name": "no marker",
+   "body": "[CR-CLAUDE-REVIEW]\nplain",
+   "id": null
+  }
+ ]
+}
