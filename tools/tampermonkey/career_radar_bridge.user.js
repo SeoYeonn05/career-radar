@@ -221,26 +221,73 @@
     return carried;
   }
 
-  function statusOf(item, outbox) { return outbox[item.key] ? outbox[item.key].status : "queued"; }
+  var KNOWN_STATUSES = { queued: true, sending: true, sent: true, needs_attention: true };
 
-  function summarize(inbox, outbox) {
-    var counts = { queued: 0, sending: 0, sent: 0, needs_attention: 0 };
-    var inInbox = {};
-    inbox.forEach(function (item) { inInbox[item.key] = true; counts[statusOf(item, outbox)]++; });
-    Object.keys(outbox).forEach(function (key) { if (!inInbox[key]) counts[outbox[key].status]++; });
-    var lastSentAt = null;
+  function normalizeStatus(status) { return KNOWN_STATUSES[status] ? status : "needs_attention"; }
+
+  // THE one place that decides the delivery status of every item. The panel counts, the
+  // preview list and the "what to send next" choice all use it, so they cannot disagree.
+  // Pure and read-only; it never changes its inputs or storage.
+  // Precedence: the outbox record wins; without one, the old v0.1.x queue's status is used
+  // (so an already-sent item is never counted as queued before any tab has migrated it);
+  // with neither, an inbox item is "queued". It does not depend on a selected conversation.
+  // Each key appears once: inbox items first, then not-yet-migrated v0.1.x items, then outbox-only records.
+  function effectiveQueue(inbox, outbox, legacyQueue) {
+    legacyQueue = legacyQueue || [];
+    var entries = [];
+    var covered = {};
+    var legacyByKey = {};
+    legacyQueue.forEach(function (item) { if (validLegacyItem(item)) legacyByKey[item.key] = item; });
+
+    function entry(item, status, note, sentAt, source) {
+      entries.push({ key: item.key, status: normalizeStatus(status), note: note || "", sentAt: sentAt || null, source: source, item: item });
+    }
+
+    inbox.forEach(function (item) {
+      var record = outbox[item.key];
+      var old = legacyByKey[item.key];
+      covered[item.key] = true;
+      if (record) entry(item, record.status, record.note, record.sentAt, "inbox");
+      else if (old && old.status && old.status !== "queued") entry(item, old.status, old.note, old.sentAt, "inbox");
+      else entry(item, "queued", "", null, "inbox");
+    });
+    legacyQueue.forEach(function (item, index) {
+      var valid = validLegacyItem(item);
+      var key = valid ? item.key : "legacy-unverified:" + index + ":" + String(item && item.key);
+      if (covered[key]) return;
+      covered[key] = true;
+      var record = outbox[key];
+      var shown = valid ? item : (record && record.legacyItem) || item || {};
+      shown = Object.assign({}, shown, { key: key });
+      if (record) entry(shown, record.status, record.note, record.sentAt, "outbox");
+      else if (valid) entry(shown, item.status || "queued", item.note, item.sentAt, "legacy");
+      else entry(shown, "needs_attention", "마이그레이션 대기: issue 번호 또는 댓글 ID를 확인할 수 없습니다.", null, "legacy");
+    });
     Object.keys(outbox).forEach(function (key) {
-      var at = outbox[key].status === "sent" ? outbox[key].sentAt : null;
-      if (at && (!lastSentAt || at > lastSentAt)) lastSentAt = at;
+      if (covered[key]) return;
+      var record = outbox[key];
+      entry(Object.assign({}, record.legacyItem || {}, { key: key }), record.status, record.note, record.sentAt, "outbox");
+    });
+    return entries;
+  }
+
+  function summarize(inbox, outbox, legacyQueue) {
+    var counts = { queued: 0, sending: 0, sent: 0, needs_attention: 0 };
+    var lastSentAt = null;
+    effectiveQueue(inbox, outbox, legacyQueue).forEach(function (e) {
+      counts[e.status]++;
+      if (e.status === "sent" && e.sentAt && (!lastSentAt || e.sentAt > lastSentAt)) lastSentAt = e.sentAt;
     });
     counts.lastSentAt = lastSentAt;
     return counts;
   }
 
-  // Oldest comment that has no delivery record yet.
-  function nextQueued(inbox, outbox) {
-    return inbox
-      .filter(function (item) { return !outbox[item.key]; })
+  // Oldest inbox comment whose real status is "queued". An item the old queue already
+  // recorded as sent is skipped even if no outbox record exists yet.
+  function nextQueued(inbox, outbox, legacyQueue) {
+    return effectiveQueue(inbox, outbox, legacyQueue)
+      .filter(function (e) { return e.source === "inbox" && e.status === "queued"; })
+      .map(function (e) { return e.item; })
       .sort(function (a, b) { return a.createdAt === b.createdAt ? a.commentId - b.commentId : (a.createdAt < b.createdAt ? -1 : 1); })[0] || null;
   }
 
@@ -453,6 +500,7 @@
     migrateInbox: migrateInbox,
     migrateOutbox: migrateOutbox,
     summarize: summarize,
+    effectiveQueue: effectiveQueue,
     nextQueued: nextQueued,
     claim: claim,
     finishDelivery: finishDelivery,
@@ -639,7 +687,8 @@
     }
 
     function render() {
-      var summary = summarize(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})));
+      // Read-only and independent of the selected conversation: nothing is migrated or written here.
+      var summary = summarize(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})), asArray(store.get(LEGACY_QUEUE_KEY, [])));
       var pending = summary.queued;
       var sending = summary.sending;
       var sent = summary.sent;
@@ -742,7 +791,7 @@
       if (busy || !selected() || generating()) return;
 
       housekeeping();
-      var item = nextQueued(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})));
+      var item = nextQueued(asArray(store.get(INBOX_KEY, [])), asMap(store.get(OUTBOX_KEY, {})), asArray(store.get(LEGACY_QUEUE_KEY, [])));
       if (!item) return;
 
       var el = composer();
