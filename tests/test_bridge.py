@@ -725,8 +725,9 @@ def test_fetch_pr_review_context_supplies_exact_head_diff_and_ci(monkeypatch: py
     context = adapters.fetch_pr_review_context(REPO, 21)
     assert head_sha in context and base_sha in context and diff in context
     assert "Python tests" in context and '"conclusion": "success"' in context
-    assert len(calls) == 3 and all(not call.get("shell") for call in calls)
+    assert len(calls) == 4 and all(not call.get("shell") for call in calls)
     assert "Accept: application/vnd.github.diff" in calls[1]["argv"]
+    assert ".head.sha" in calls[2]["argv"]
 
 
 # --- global single-instance lock ----------------------------------------------------------------------------
