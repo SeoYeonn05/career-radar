@@ -382,6 +382,7 @@ def test_attempt_is_saved_before_claude_runs() -> None:
     h = Harness(gh)
     poll(base_state(5), h.svc, execute=True)
     assert h.at_ask[0].issue_attempts == {1: 1} and h.at_ask[0].daily_count == 1
+    assert h.at_ask[0].requests[20].attempts == 1
 
 
 def test_crash_during_claude_still_consumes_the_attempt() -> None:
@@ -392,6 +393,7 @@ def test_crash_during_claude_still_consumes_the_attempt() -> None:
     with pytest.raises(Crash):
         poll(base_state(5), h.svc, execute=True)
     assert h.saved[-1].issue_attempts == {1: 1} and h.saved[-1].requests[20].status == PENDING
+    assert h.saved[-1].requests[20].attempts == 1
 
 
 def test_reservation_save_failure_means_claude_does_not_run() -> None:
@@ -401,31 +403,34 @@ def test_reservation_save_failure_means_claude_does_not_run() -> None:
     h.fail_save_from = 2  # discovery saves, reservation fails
     state = poll(base_state(5), h.svc, execute=True)
     assert h.asked == [] and state.issue_attempts.get(1, 0) == 0 and state.daily_count == 0
-    assert state.requests[20].status == PENDING  # still queued for a later poll
+    assert state.requests[20].status == PENDING and state.requests[20].attempts == 0  # still queued for a later poll
 
 
-def test_issue_limit_keeps_request_pending_and_other_issues_continue() -> None:
-    gh = FakeGitHub()
-    gh.add(20, 1, f"{M}\nreview")
-    gh.add(21, 2, f"{M}\nreview")
-    h = Harness(gh)
-    state = base_state(5)
-    state.issue_attempts[1] = watcher.MAX_ISSUE_ATTEMPTS
-    state = poll(state, h.svc, execute=True)
-    assert state.requests[20].status == PENDING and state.requests[21].status == HANDLED
-    assert len(h.asked) == 1
-
-
-def test_three_attempts_per_issue_then_stop() -> None:
+def test_cumulative_issue_attempts_do_not_block_distinct_requests() -> None:
     gh = FakeGitHub()
     h = Harness(gh)
     state = base_state(5)
+    state.issue_attempts[1] = watcher.MAX_REQUEST_ATTEMPTS  # historical count is not a gate
     for rid in (20, 21, 22, 23):
-        gh.add(rid, 1, f"{M}\nreview {rid}")
+        gh.add(rid, 1, f"{M}\\nreview {rid}")
+    for _ in range(4):
         state = poll(state, h.svc, execute=True)
-    assert len(h.asked) == 3
-    assert state.requests[23].status == PENDING  # preserved, not dropped
+    assert len(h.asked) == 4
+    assert all(state.requests[rid].status == HANDLED for rid in (20, 21, 22, 23))
+    assert all(state.requests[rid].attempts == 1 for rid in (20, 21, 22, 23))
 
+
+def test_request_attempt_limit_does_not_block_a_sibling_request() -> None:
+    gh = FakeGitHub()
+    gh.add(20, 1, f"{M}\\nreview blocked")
+    gh.add(21, 1, f"{M}\\nreview available")
+    h = Harness(gh)
+    state = base_state(5)
+    state.requests[20] = Request(1, iso(20), PENDING, watcher.MAX_REQUEST_ATTEMPTS)
+    state = poll(state, h.svc, execute=True)
+    assert state.requests[20].status == PENDING
+    assert state.requests[21].status == HANDLED
+    assert len(h.asked) == 1
 
 def test_daily_limit_uses_kst_dates() -> None:
     gh = FakeGitHub()
@@ -449,13 +454,24 @@ def test_state_round_trip_and_atomic_file(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     assert load_repo_state(path, REPO) is None
     state = base_state(7)
-    state.requests[8] = Request(2, iso(8), FAILED)
+    state.requests[8] = Request(2, iso(8), FAILED, 2)
     state.issue_attempts[2] = 1
     state.daily_date, state.daily_count, state.issue_kinds[2] = "2026-12-10", 4, "issue"
     save_repo_state(path, REPO, state)
     assert load_repo_state(path, REPO) == state
     assert not path.with_name("state.json.tmp").exists()
 
+
+def test_existing_v2_state_without_request_attempts_loads_with_zero(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    state = base_state(7)
+    state.requests[8] = Request(2, iso(8), PENDING)
+    save_repo_state(path, REPO, state)
+    data = json.loads(path.read_text("utf-8"))
+    data["repos"][REPO]["requests"]["8"].pop("attempts")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    loaded = load_repo_state(path, REPO)
+    assert loaded.requests[8].attempts == 0
 
 def test_corrupt_or_newer_state_raises_instead_of_resetting(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
@@ -584,9 +600,18 @@ def test_resume_issue_resets_only_that_issue(cli: FakeGitHub, tmp_path: Path) ->
     state_file = tmp_path / "state.json"
     state = base_state(5)
     state.issue_attempts = {5: 3, 6: 2}
+    state.requests = {
+        20: Request(5, iso(20), PENDING, 3),
+        21: Request(5, iso(21), HANDLED, 1),
+        22: Request(6, iso(22), PENDING, 2),
+    }
     save_repo_state(state_file, REPO, state)
     assert watcher.main(["--repo", REPO, "--resume-issue", "5", "--state-file", str(state_file)]) == 0
-    assert load_repo_state(state_file, REPO).issue_attempts == {5: 0, 6: 2}
+    resumed = load_repo_state(state_file, REPO)
+    assert resumed.issue_attempts == {5: 0, 6: 2}
+    assert resumed.requests[20].attempts == 0
+    assert resumed.requests[21].attempts == 1  # completed requests are untouched
+    assert resumed.requests[22].attempts == 2  # other issues are untouched
 
 
 # --- adapters (subprocess mocked) ---------------------------------------------------------------------
