@@ -3,9 +3,11 @@ import pytest
 from career_radar.bridge.nonce_ledger import *
 def item(n="n-1"): return NonceEntry(n.ljust(32,"x"),"15-1","a"*64,"exec-1")
 def test_unique_append_and_duplicate_block(tmp_path):
- l=NonceLedger(tmp_path/"secure"/"nonces.jsonl"); l.consume(item()); l.consume(item("n-2"))
- assert [x.nonce for x in l.entries()]==["n-1","n-2"]
- with pytest.raises(NonceReuseError): l.consume(item())
+ nonce1="n-1"+"x"*29
+ nonce2="n-2"+"x"*29
+ l=NonceLedger(tmp_path/"secure"/"nonces.jsonl"); l.consume(item(nonce1)); l.consume(item(nonce2))
+ assert [x.nonce for x in l.entries()]==[nonce1,nonce2]
+ with pytest.raises(NonceReuseError): l.consume(item(nonce1))
  assert (tmp_path/"secure"/"nonces.jsonl").stat().st_mode & 0o777 == 0o600
 def test_partial_or_malformed_ledger_fails_closed(tmp_path):
  p=tmp_path/"secure"/"nonces.jsonl"; p.parent.mkdir(mode=0o700); p.write_bytes(b"{partial"); p.chmod(0o600)
