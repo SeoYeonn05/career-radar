@@ -6,7 +6,7 @@ def document():
  return {"task_id":"15-1","title":"Implement task runner","scope":{"task_id":"15-1","repository":"SeoYeonn05/career-radar",
  "workspace":"/tmp/work","branch":"cr/task-15-1","base_branch":"main","base_sha":"b"*40,"design_digest":D,"config_digest":"b"*64,
  "allow":["src/**","tests/**"],"protected":[".env"],"test_commands":[["python","-m","pytest","-q"]],"container_image_digest":"sha256:"+D,
- "network_policy":"none","mount_policy":["workspace:ro"],"allowed_env_names":["HOME","PATH"],"allowed_actions":["commit","push","open_pr"],
+ "network_policy":"none","mount_policy":["workspace:ro"],"allowed_env_names":["HOME","PATH"],"allowed_actions":["implement","run_tests","commit","push","open_pr"],
  "limits_digest":"c"*64,"policy_digest":"d"*64},"limits":{"max_calls_total":9,"max_calls_per_kind":{"design":3,"design_revision":2,
  "implement":1,"implementation_review":2,"implementation_revision":2,"repair":3}},"expires_at":"2026-12-12T04:00:00+09:00",
  "risk_notice":"host Claude is not OS isolated"}

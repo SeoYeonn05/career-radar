@@ -1,19 +1,20 @@
-"""Safe inspection CLI for the Issue #15 local implementer.
-
-Planning and read-only validation are available. Actual execution remains fail-closed until
-PR-B integration, signer custody, container isolation, and separate first activation approval.
-"""
 from __future__ import annotations
-import argparse,json,sys
+import argparse
+import json
+import sys
+import secrets
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
-from career_radar.bridge.execution_budget import LimitsV2
-from career_radar.bridge.execution_store import ExecutionStoreError,TaskExecutionStore
-from career_radar.bridge.workspace import WorkspaceSpec,verify_workspace
-from career_radar.bridge.approval_binding import ExecutionScopeV2
 
+from career_radar.bridge.execution_budget import LimitsV2
+from career_radar.bridge.execution_store import ExecutionStoreError, TaskExecutionStore
+from career_radar.bridge.workspace import WorkspaceSpec, verify_workspace
+from career_radar.bridge.approval_binding import ExecutionScopeV2
+from career_radar.bridge.approval_intent_store import ApprovalIntentError, ApprovalIntentRecord, ApprovalIntentStore
+from career_radar.bridge.local_approval import ApprovalPlan, ApprovalPromptError, request_local_approval
+from career_radar.bridge.nonce_ledger import NonceEntry, NonceLedger, NonceLedgerError
 class CliError(RuntimeError): pass
 @dataclass(frozen=True)
 class TaskPlanDocument:
