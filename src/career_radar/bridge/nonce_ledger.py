@@ -1,6 +1,6 @@
 """Append-only process-safe nonce ledger. Corruption and partial writes fail closed."""
 from __future__ import annotations
-import fcntl,json,os,stat
+import fcntl,json,os,stat,re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +12,15 @@ class NonceReuseError(NonceLedgerError): pass
 @dataclass(frozen=True)
 class NonceEntry:
     nonce:str; task_id:str; approval_digest:str; execution_id:str
+    def __post_init__(self):
+        for name in ("nonce","task_id","execution_id"):
+            value=getattr(self,name)
+            if not isinstance(value,str) or not value.strip() or any(ord(c)<32 for c in value):
+                raise ValueError(f"{name} must be a non-empty single-line string")
+        if len(self.nonce)<24:
+            raise ValueError("nonce must contain at least 24 characters")
+        if not isinstance(self.approval_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",self.approval_digest):
+            raise ValueError("approval_digest must be a SHA-256 digest")
     def as_dict(self): return {"nonce":self.nonce,"task_id":self.task_id,"approval_digest":self.approval_digest,"execution_id":self.execution_id}
 
 class NonceLedger:
@@ -62,12 +71,20 @@ class NonceLedger:
         if not all(isinstance(v,str) and v for v in entry.as_dict().values()): raise ValueError("nonce entry fields must be non-empty strings")
         with self._locked():
             if any(x.nonce==entry.nonce for x in self._read()): raise NonceReuseError("nonce has already been consumed")
+            created=not self.path.exists()
             data=json.dumps(entry.as_dict(),sort_keys=True,separators=(",",":")).encode()+b"\n"
             fd=self._open(self.path,os.O_WRONLY|os.O_CREAT|os.O_APPEND)
             try:
-                n=os.write(fd,data)
-                if n!=len(data): raise NonceLedgerError("incomplete append; manual recovery required")
+                view=memoryview(data)
+                while view:
+                    n=os.write(fd,view)
+                    if n<=0: raise NonceLedgerError("incomplete append; manual recovery required")
+                    view=view[n:]
                 os.fsync(fd)
             finally: os.close(fd)
+            if created:
+                dir_fd=os.open(self.path.parent,os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
+                try: os.fsync(dir_fd)
+                finally: os.close(dir_fd)
     def entries(self):
         with self._locked(): return tuple(self._read())
