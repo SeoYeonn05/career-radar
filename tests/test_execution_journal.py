@@ -22,3 +22,18 @@ def test_tampering_breaks_hash_chain(tmp_path):
  j.append_once(execution_id="e1",event_type="start",operation_key="start",occurred_at=T,payload={"state":"started"})
  obj=json.loads(p.read_text()); obj["payload"]["state"]="done"; p.write_text(json.dumps(obj)+"\n"); p.chmod(0o600)
  with pytest.raises(JournalError): j.events()
+
+
+def test_secret_values_inside_tuples_and_lists_are_rejected(tmp_path):
+    journal = ExecutionJournal(tmp_path / "secure" / "task.jsonl", "15-1")
+    token = "ghp_" + "x" * 32
+    with pytest.raises(JournalError, match="secret-like value"):
+        journal.append_once(
+            execution_id="e1", event_type="data", operation_key="secret-list",
+            occurred_at=T, payload={"arguments": ("python", token)}
+        )
+    with pytest.raises(JournalError, match="secret-like value"):
+        journal.append_once(
+            execution_id="e1", event_type="data", operation_key="secret-nested",
+            occurred_at=T, payload={"nested": [{"value": token}]}
+        )

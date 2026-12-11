@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from career_radar.bridge.logic import find_secret
 
 _GENESIS="0"*64
 _SECRET=("token","password","secret","credential","private_key","api_key")
@@ -36,8 +37,10 @@ class ExecutionJournal:
             for k,v in value.items():
                 if not isinstance(k,str) or any(s in k.casefold() for s in _SECRET): raise JournalError(f"secret-like journal field: {path}.{k}")
                 ExecutionJournal._secrets(v,f"{path}.{k}")
-        elif isinstance(value,list):
+        elif isinstance(value,(list,tuple)):
             for i,v in enumerate(value): ExecutionJournal._secrets(v,f"{path}[{i}]")
+        elif isinstance(value,str) and find_secret(value):
+            raise JournalError(f"secret-like value in journal payload: {path}")
     @staticmethod
     def _open(path,flags):
         try: fd=os.open(path,flags|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_CLOEXEC",0),0o600)
