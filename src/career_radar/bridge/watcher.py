@@ -10,7 +10,7 @@ Dry-run is the default and never writes state, runs Claude, or posts anything.
     python -m career_radar.bridge.watcher --execute
     # Debug one issue, read-only (never touches the operating state):
     python -m career_radar.bridge.watcher --issue 5
-    # Allow more automatic runs on an issue that hit its limit:
+    # Resume pending requests on an issue after their attempt limit:
     python -m career_radar.bridge.watcher --resume-issue 5
 """
 
