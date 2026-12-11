@@ -434,7 +434,7 @@ def test_request_attempt_limit_does_not_block_a_sibling_request() -> None:
 
 def test_five_attempts_per_request_then_waits_without_dropping_request() -> None:
     gh = FakeGitHub()
-    gh.add(20, 1, f"{M}\\nreview")
+    gh.add(20, 1, f"{M}\nreview")
     h = Harness(gh)
     h.ask_error = Crash()
     state = base_state(5)
@@ -445,10 +445,10 @@ def test_five_attempts_per_request_then_waits_without_dropping_request() -> None
         state = copy.deepcopy(h.saved[-1])
         assert state.requests[20].attempts == expected_attempts
 
-    with pytest.raises(Exception):
-        state = poll(state, h.svc, execute=True)
+    state = poll(state, h.svc, execute=True)
     assert len(h.asked) == 5
     assert state.requests[20].status == PENDING
+    assert state.requests[20].attempts == 5
 
 
 
