@@ -1,7 +1,9 @@
 """Pure workflow model for the collaboration bridge. No I/O, no clock reads, no git, no network.
 
 Contents
-- TaskStatus / TRANSITIONS / check_transition: the allowed life cycle of one task.
+- TaskStatus / TRANSITIONS / check_transition: the allowed life cycle of one task. Leaving
+  needs_attention depends on the ORIGIN (where the task was when it entered): see
+  _ATTENTION_EXITS_BY_ORIGIN; TRANSITIONS[needs_attention] is only the union (upper bound).
 - AttentionReason: why a task is in ``needs_attention`` (one state, many reasons).
 - parse_task_meta / render_task_meta: the versioned, strict metadata line of a task comment.
 - Limits / Usage / check_limits / next_review_round / is_expired: hard limits as pure functions.
@@ -114,13 +116,36 @@ _MAIN_PATH: dict[TaskStatus, frozenset[TaskStatus]] = {
     S.FINAL_REVIEW: frozenset({S.DONE}),
 }
 
-# Safe re-entry points after needs_attention. `approved`, `implementing` and `pr_open` are absent
-# on purpose: an unclear implementation or publication is never re-run automatically, and a new
-# approval needs a fresh pass through awaiting_user.
-_ATTENTION_EXITS: frozenset[TaskStatus] = frozenset(
-    {S.DESIGN_PENDING, S.AWAITING_USER, S.MANUAL_TEST_REQUIRED, S.READY_FOR_PR,
-     S.CANCELLED, S.SUPERSEDED, S.EXPIRED}
+# Where a task may go after needs_attention depends on its ORIGIN: the state it was in when it
+# entered needs_attention (the ``from`` of the last status change; task_record.attention_origin
+# computes it from the events, it is never stored). `approved`, `implementing`, `pr_open` and
+# `final_review` can only go back to awaiting_user (a new approval) or be cancelled; an unclear
+# implementation or publication is never re-run automatically. Nothing returns to `approved`.
+_NO_DESIGN_YET: frozenset[TaskStatus] = frozenset({S.DESIGN_PENDING, S.CANCELLED, S.SUPERSEDED, S.EXPIRED})
+# A design exists once it was submitted, so these origins may also go back to the user (never to approved).
+_DESIGN_EXISTS: frozenset[TaskStatus] = _NO_DESIGN_YET | {S.AWAITING_USER}
+_ATTENTION_EXITS_BY_ORIGIN: Mapping[TaskStatus, frozenset[TaskStatus]] = MappingProxyType(
+    {
+        S.REQUESTED: _NO_DESIGN_YET,
+        S.DESIGN_PENDING: _NO_DESIGN_YET,
+        S.DESIGN_SUBMITTED: _DESIGN_EXISTS,
+        S.REVIEW_PENDING: _DESIGN_EXISTS,
+        S.REVISION_SUBMITTED: _DESIGN_EXISTS,
+        S.AWAITING_USER: frozenset(
+            {S.DESIGN_PENDING, S.AWAITING_USER, S.CANCELLED, S.SUPERSEDED, S.EXPIRED}
+        ),
+        S.APPROVED: frozenset({S.AWAITING_USER, S.CANCELLED, S.EXPIRED}),
+        S.IMPLEMENTING: frozenset({S.AWAITING_USER, S.CANCELLED}),
+        S.MANUAL_TEST_REQUIRED: frozenset(
+            {S.MANUAL_TEST_REQUIRED, S.AWAITING_USER, S.CANCELLED, S.EXPIRED}
+        ),
+        S.READY_FOR_PR: frozenset({S.READY_FOR_PR, S.AWAITING_USER, S.CANCELLED, S.EXPIRED}),
+        S.PR_OPEN: frozenset({S.AWAITING_USER, S.CANCELLED}),
+        S.FINAL_REVIEW: frozenset({S.AWAITING_USER, S.CANCELLED}),
+    }
 )
+# TRANSITIONS[needs_attention] is only the upper bound: the union of every origin's exits.
+_ATTENTION_EXITS_UPPER_BOUND: frozenset[TaskStatus] = frozenset().union(*_ATTENTION_EXITS_BY_ORIGIN.values())
 
 
 def _build_transitions() -> Mapping[TaskStatus, frozenset[TaskStatus]]:
@@ -129,7 +154,7 @@ def _build_transitions() -> Mapping[TaskStatus, frozenset[TaskStatus]]:
         if status in TERMINAL:
             table[status] = frozenset()
         elif status is S.NEEDS_ATTENTION:
-            table[status] = _ATTENTION_EXITS
+            table[status] = _ATTENTION_EXITS_UPPER_BOUND
         else:
             extra = {S.NEEDS_ATTENTION, S.CANCELLED}
             if status in _PRE_APPROVAL:
@@ -153,31 +178,55 @@ def is_terminal(status: TaskStatus | str) -> bool:
 
 
 def check_transition(
-    src: TaskStatus | str, dst: TaskStatus | str, reason: AttentionReason | str | None = None
+    src: TaskStatus | str,
+    dst: TaskStatus | str,
+    reason: AttentionReason | str | None = None,
+    attention_origin: TaskStatus | str | None = None,
 ) -> None:
     """Raise InvalidTransition unless src -> dst is allowed.
 
     Strings are accepted so values read from JSON can be checked directly. A reason is required
     when dst is needs_attention and forbidden for every other destination.
+
+    When ``src`` is needs_attention, ``attention_origin`` (the state the task was in when it entered
+    needs_attention) is REQUIRED: a missing or unknown origin is refused, never replaced by a
+    default policy, and ``dst`` must be one of that origin's exits. For any other ``src`` an origin
+    is refused too, so the argument cannot be mistaken for something that matters there.
     """
     try:
         source, target = TaskStatus(src), TaskStatus(dst)
         why = None if reason is None else AttentionReason(reason)
+        origin = None if attention_origin is None else TaskStatus(attention_origin)
     except ValueError as exc:
-        raise InvalidTransition(f"unknown status or reason: {exc}") from exc
+        raise InvalidTransition(f"unknown status, reason or origin: {exc}") from exc
     if target is S.NEEDS_ATTENTION and why is None:
         raise InvalidTransition("needs_attention requires a reason")
     if target is not S.NEEDS_ATTENTION and why is not None:
         raise InvalidTransition("a reason is only valid when entering needs_attention")
     if target not in TRANSITIONS[source]:
         raise InvalidTransition(f"{source.value} -> {target.value} is not allowed")
+    if source is S.NEEDS_ATTENTION:
+        if origin is None:
+            raise InvalidTransition("leaving needs_attention requires the attention origin")
+        exits = _ATTENTION_EXITS_BY_ORIGIN.get(origin)
+        if exits is None:
+            raise InvalidTransition(f"{origin.value} is not a state a task can enter needs_attention from")
+        if target not in exits:
+            raise InvalidTransition(
+                f"needs_attention (entered from {origin.value}) -> {target.value} is not allowed"
+            )
+    elif origin is not None:
+        raise InvalidTransition("an attention origin is only valid when leaving needs_attention")
 
 
 def can_transition(
-    src: TaskStatus | str, dst: TaskStatus | str, reason: AttentionReason | str | None = None
+    src: TaskStatus | str,
+    dst: TaskStatus | str,
+    reason: AttentionReason | str | None = None,
+    attention_origin: TaskStatus | str | None = None,
 ) -> bool:
     try:
-        check_transition(src, dst, reason)
+        check_transition(src, dst, reason, attention_origin)
     except InvalidTransition:
         return False
     return True
