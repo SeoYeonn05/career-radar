@@ -412,7 +412,7 @@ def test_cumulative_issue_attempts_do_not_block_distinct_requests() -> None:
     state = base_state(5)
     state.issue_attempts[1] = watcher.MAX_REQUEST_ATTEMPTS  # historical count is not a gate
     for rid in (20, 21, 22, 23):
-        gh.add(rid, 1, f"{M}\\nreview {rid}")
+        gh.add(rid, 1, f"{M}\nreview {rid}")
     for _ in range(4):
         state = poll(state, h.svc, execute=True)
     assert len(h.asked) == 4
@@ -422,8 +422,8 @@ def test_cumulative_issue_attempts_do_not_block_distinct_requests() -> None:
 
 def test_request_attempt_limit_does_not_block_a_sibling_request() -> None:
     gh = FakeGitHub()
-    gh.add(20, 1, f"{M}\\nreview blocked")
-    gh.add(21, 1, f"{M}\\nreview available")
+    gh.add(20, 1, f"{M}\nreview blocked")
+    gh.add(21, 1, f"{M}\nreview available")
     h = Harness(gh)
     state = base_state(5)
     state.requests[20] = Request(1, iso(20), PENDING, watcher.MAX_REQUEST_ATTEMPTS)
@@ -431,6 +431,7 @@ def test_request_attempt_limit_does_not_block_a_sibling_request() -> None:
     assert state.requests[20].status == PENDING
     assert state.requests[21].status == HANDLED
     assert len(h.asked) == 1
+
 
 def test_daily_limit_uses_kst_dates() -> None:
     gh = FakeGitHub()
@@ -472,6 +473,7 @@ def test_existing_v2_state_without_request_attempts_loads_with_zero(tmp_path: Pa
     path.write_text(json.dumps(data), encoding="utf-8")
     loaded = load_repo_state(path, REPO)
     assert loaded.requests[8].attempts == 0
+
 
 def test_corrupt_or_newer_state_raises_instead_of_resetting(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
