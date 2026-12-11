@@ -138,8 +138,10 @@ def test_reconcile_unknown_requires_tty_and_blocks_next_call(tmp_path, monkeypat
     assert main(["reconcile-unknown", "15-9", "interrupted", "--store", str(store)]) == 2
 
     monkeypatch.setattr(implementer_cli.sys, "stdin", TTY("MARK UNKNOWN 15-9 interrupted\\n"))
-    monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
+    output = TTY()
+    monkeypatch.setattr(implementer_cli.sys, "stdout", output)
     assert main(["reconcile-unknown", "15-9", "interrupted", "--store", str(store)]) == 0
-    result = json.loads(capsys.readouterr().out)
+    rendered = output.getvalue()
+    result = json.loads(rendered[rendered.index("{"):])
     assert result["call_marked_unknown"] is True
     assert result["future_claude_calls_blocked"] is True
