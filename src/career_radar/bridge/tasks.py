@@ -249,13 +249,16 @@ class TaskMeta:
 
 
 def _validate_fields(version: int, kind: CommentKind, task_id: int | None, round_: int) -> None:
-    if version != META_VERSION:
-        raise TaskMetaError("unsupported_version", str(version))
+    # bool is an int subclass: True == 1 would pass the comparisons below but render as "v=True".
+    if isinstance(version, bool) or not isinstance(version, int) or version != META_VERSION:
+        raise TaskMetaError("unsupported_version", repr(version))
     if kind is CommentKind.REQUEST:
         if task_id is not None:
             raise TaskMetaError("bad_task_id", "a request uses task=new")
     elif task_id is None or isinstance(task_id, bool) or not isinstance(task_id, int) or task_id < 1:
         raise TaskMetaError("bad_task_id", f"{kind.value} needs a positive task id")
+    if isinstance(round_, bool) or not isinstance(round_, int):
+        raise TaskMetaError("bad_round", f"round must be an integer, not {round_!r}")
     if kind in _ROUND_KINDS:
         if not 1 <= round_ <= MAX_REVIEW_ROUNDS:
             raise TaskMetaError("bad_round", f"{kind.value} needs round 1..{MAX_REVIEW_ROUNDS}")
@@ -328,6 +331,29 @@ def _require_count(value: object, name: str) -> None:
         raise ValueError(f"{name} must be an integer >= 0")
 
 
+def _require_number(value: object, name: str) -> None:
+    """A finite int or float. bool is refused although it is an int subclass."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    # An int is always finite; math.isfinite(10**1000) would raise OverflowError, so only floats are checked.
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+
+
+def _frozen_counts(value: Mapping[str, int], name: str) -> Mapping[str, int]:
+    """Validate a kind -> count mapping and return a read-only COPY, so the caller's own dict can
+    no longer change a limit or a usage figure after the object was checked."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a mapping")
+    copy: dict[str, int] = {}
+    for kind, count in value.items():
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"{name} keys must be non-empty strings, not {kind!r}")
+        _require_count(count, f"{name}[{kind!r}]")
+        copy[kind] = count
+    return MappingProxyType(copy)
+
+
 @dataclass(frozen=True)
 class Limits:
     """Hard limits of one task. There are deliberately no defaults: the numbers are proposals that
@@ -347,11 +373,14 @@ class Limits:
         _require_count(self.max_review_rounds, "max_review_rounds")
         if self.max_review_rounds > MAX_REVIEW_ROUNDS:
             raise ValueError(f"max_review_rounds must be <= {MAX_REVIEW_ROUNDS}")
-        for kind, count in self.max_calls_per_kind.items():
-            _require_count(count, f"max_calls_per_kind[{kind!r}]")
+        object.__setattr__(
+            self, "max_calls_per_kind", _frozen_counts(self.max_calls_per_kind, "max_calls_per_kind")
+        )
         threshold = self.estimated_cost_stop_usd
-        if threshold is not None and not (math.isfinite(threshold) and threshold > 0):
-            raise ValueError("estimated_cost_stop_usd must be a positive finite number or None")
+        if threshold is not None:
+            _require_number(threshold, "estimated_cost_stop_usd")
+            if threshold <= 0:
+                raise ValueError("estimated_cost_stop_usd must be a positive finite number or None")
 
 
 @dataclass(frozen=True)
@@ -370,9 +399,9 @@ class Usage:
         _require_count(self.calls_total, "calls_total")
         _require_count(self.review_rounds_used, "review_rounds_used")
         _require_count(self.unknown_cost_calls, "unknown_cost_calls")
-        for kind, count in self.calls_by_kind.items():
-            _require_count(count, f"calls_by_kind[{kind!r}]")
-        if not (math.isfinite(self.estimated_cost_usd) and self.estimated_cost_usd >= 0):
+        object.__setattr__(self, "calls_by_kind", _frozen_counts(self.calls_by_kind, "calls_by_kind"))
+        _require_number(self.estimated_cost_usd, "estimated_cost_usd")
+        if self.estimated_cost_usd < 0:
             raise ValueError("estimated_cost_usd must be a finite number >= 0")
 
 

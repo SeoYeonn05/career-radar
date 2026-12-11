@@ -9,6 +9,7 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -231,6 +232,33 @@ def test_an_invalid_metadata_object_cannot_be_rendered(meta: TaskMeta, reason: s
     assert info.value.reason == reason
 
 
+@pytest.mark.parametrize(
+    ("meta", "reason"),
+    [
+        (TaskMeta(CommentKind.DESIGN, 5, 0, version=True), "unsupported_version"),  # True == 1
+        (TaskMeta(CommentKind.DESIGN, 5, 0, version=1.0), "unsupported_version"),
+        (TaskMeta(CommentKind.DESIGN, 5, False), "bad_round"),  # False == 0
+        (TaskMeta(CommentKind.REQUEST, None, False), "bad_round"),
+        (TaskMeta(CommentKind.DESIGN_REVIEW, 5, True), "bad_round"),  # True == 1
+        (TaskMeta(CommentKind.REVISION, 5, True), "bad_round"),
+        (TaskMeta(CommentKind.DESIGN, 5, 0.0), "bad_round"),
+        (TaskMeta(CommentKind.DESIGN, 5, "0"), "bad_round"),
+    ],
+)
+def test_a_bool_or_other_non_integer_version_or_round_cannot_be_rendered(meta: TaskMeta, reason: str) -> None:
+    with pytest.raises(TaskMetaError) as info:
+        render_task_meta(meta)
+    assert info.value.reason == reason
+
+
+def test_plain_integer_version_and_round_are_still_rendered_and_parse_back() -> None:
+    meta = TaskMeta(CommentKind.REVISION, 5, 2, version=1)
+    line = render_task_meta(meta)
+    assert line == "<!-- cr-bridge:task v=1 task=5 kind=revision round=2 -->"
+    assert parse_task_meta(f"{TASK_CLAUDE_MARKER}\n{line}") == meta
+    assert render_task_meta(TaskMeta(CommentKind.REQUEST, None, 0)).endswith("round=0 -->")
+
+
 def test_a_kind_given_as_a_string_is_rendered_like_the_enum() -> None:
     assert render_task_meta(TaskMeta("design", 5, 0)) == render_task_meta(TaskMeta(CommentKind.DESIGN, 5, 0))
 
@@ -451,6 +479,80 @@ def test_invalid_limits_are_refused(overrides: dict) -> None:
 def test_invalid_usage_is_refused(overrides: dict) -> None:
     with pytest.raises(ValueError):
         make_usage(**overrides)
+
+
+def test_limits_keep_their_own_copy_of_the_callers_mapping() -> None:
+    kinds = {"design": 1}
+    limits = make_limits(max_calls_per_kind=kinds)
+    kinds["design"] = 10
+    kinds["extra"] = 3
+    assert dict(limits.max_calls_per_kind) == {"design": 1}
+    blocked = check_limits(limits, make_usage(calls_by_kind={"design": 1}), "design", T0)
+    assert LimitReason.CALLS_FOR_KIND in blocked.reasons  # still limited to 1, not 10
+
+
+def test_usage_keeps_its_own_copy_of_the_callers_mapping() -> None:
+    counts = {"design": 0}
+    usage = make_usage(calls_by_kind=counts)
+    counts["design"] = 99
+    counts["extra"] = 1
+    assert dict(usage.calls_by_kind) == {"design": 0}
+    assert check_limits(make_limits(), usage, "design", T0).allowed
+
+
+def test_the_mappings_inside_limits_and_usage_are_read_only() -> None:
+    limits, usage = make_limits(), make_usage(calls_by_kind={"design": 1})
+    for mapping in (limits.max_calls_per_kind, usage.calls_by_kind):
+        assert isinstance(mapping, MappingProxyType)
+        with pytest.raises(TypeError):
+            mapping["design"] = 5  # type: ignore[index]
+        with pytest.raises(TypeError):
+            del mapping["design"]  # type: ignore[attr-defined]
+    assert limits.max_calls_per_kind["design"] == 1
+    assert usage.calls_by_kind["design"] == 1
+
+
+@pytest.mark.parametrize(
+    "mapping", [{1: 1}, {"": 1}, {"design": True}, {"design": 1.5}, {"design": "1"}, ["design"], None],
+)
+def test_malformed_kind_mappings_are_refused_in_limits_and_usage(mapping: object) -> None:
+    with pytest.raises(ValueError):
+        make_limits(max_calls_per_kind=mapping)
+    with pytest.raises(ValueError):
+        make_usage(calls_by_kind=mapping)
+
+
+@pytest.mark.parametrize("value", [True, False, "5", None])
+def test_a_bool_or_non_number_is_not_a_cost_figure(value: object) -> None:
+    with pytest.raises(ValueError):
+        make_usage(estimated_cost_usd=value)
+    if value is not None:  # None means "no threshold" for the limit
+        with pytest.raises(ValueError):
+            make_limits(estimated_cost_stop_usd=value)
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 3, 2.5])
+def test_plain_numbers_are_still_accepted_as_a_usage_cost(value: float) -> None:
+    assert make_usage(estimated_cost_usd=value).estimated_cost_usd == value
+
+
+@pytest.mark.parametrize("value", [1, 5, 0.01, 5.0])
+def test_plain_positive_numbers_are_still_accepted_as_a_threshold(value: float) -> None:
+    assert make_limits(estimated_cost_stop_usd=value).estimated_cost_stop_usd == value
+
+
+def test_a_huge_int_is_a_valid_cost_and_threshold_without_overflow() -> None:
+    huge = 10**1000
+    assert make_usage(estimated_cost_usd=huge).estimated_cost_usd == huge
+    assert make_limits(estimated_cost_stop_usd=huge).estimated_cost_stop_usd == huge
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nan_and_infinity_are_still_refused_as_cost_figures(value: float) -> None:
+    with pytest.raises(ValueError):
+        make_usage(estimated_cost_usd=value)
+    with pytest.raises(ValueError):
+        make_limits(estimated_cost_stop_usd=value)
 
 
 def test_limits_and_usage_are_immutable() -> None:
