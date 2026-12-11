@@ -416,15 +416,15 @@ def test_issue_limit_keeps_request_pending_and_other_issues_continue() -> None:
     assert len(h.asked) == 1
 
 
-def test_three_attempts_per_issue_then_stop() -> None:
+def test_five_attempts_per_issue_then_stop() -> None:
     gh = FakeGitHub()
     h = Harness(gh)
     state = base_state(5)
-    for rid in (20, 21, 22, 23):
+    for rid in (20, 21, 22, 23, 24, 25):
         gh.add(rid, 1, f"{M}\nreview {rid}")
         state = poll(state, h.svc, execute=True)
-    assert len(h.asked) == 3
-    assert state.requests[23].status == PENDING  # preserved, not dropped
+    assert len(h.asked) == 5
+    assert state.requests[25].status == PENDING  # preserved, not dropped
 
 
 def test_daily_limit_uses_kst_dates() -> None:
