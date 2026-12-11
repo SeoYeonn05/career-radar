@@ -146,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     approve = sub.add_parser("approve-intent", help="record a local TTY approval intent (does not enable execution)")
     approve.add_argument("plan", type=Path)
     approve.add_argument("--store-dir", type=Path, required=True)
+    reconcile = sub.add_parser("reconcile-unknown", help="mark an orphaned call cost unknown; blocks further Claude calls")
+    reconcile.add_argument("task_id")
+    reconcile.add_argument("call_id")
+    reconcile.add_argument("--store", type=Path, required=True)
     execute = sub.add_parser("execute", help="run an approved task (currently disabled by safety gates)")
     execute.add_argument("plan", type=Path)
     return parser
@@ -252,6 +256,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "task_id": intent.task_id,
                 "execution_id": execution_id,
                 "record": str(saved),
+            }, indent=2))
+            return 0
+        if args.command == "reconcile-unknown":
+            if not getattr(sys.stdin, "isatty", lambda: False)() or not getattr(sys.stdout, "isatty", lambda: False)():
+                raise CliError("reconciling an unknown-cost call requires an interactive TTY")
+            phrase = f"MARK UNKNOWN {args.task_id} {args.call_id}"
+            sys.stdout.write(
+                "This records the interrupted call as UNKNOWN COST and permanently blocks further Claude calls "
+                "for this task under the current budget policy.\\n"
+                f"Type exactly {phrase} to continue: "
+            )
+            sys.stdout.flush()
+            if sys.stdin.readline().rstrip("\\r\\n") != phrase:
+                print("reconciliation cancelled")
+                return 1
+            snapshot = TaskExecutionStore(args.store).mark_call_unknown(
+                args.task_id, args.call_id, datetime.now().astimezone()
+            )
+            print(json.dumps({
+                "call_marked_unknown": True,
+                "future_claude_calls_blocked": bool(snapshot.usage.unknown_cost_calls),
+                "task_id": snapshot.task_id,
+                "unknown_cost_calls": snapshot.usage.unknown_cost_calls,
+                "pending_calls": [call for call, kind in snapshot.pending_calls],
             }, indent=2))
             return 0
         if args.command == "execute":

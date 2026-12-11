@@ -113,3 +113,33 @@ def test_dry_run_checks_workspace(tmp_path, monkeypatch, capsys):
     assert main(["dry-run", str(path)]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["dry_run"] and data["workspace_verified"] and not data["execution_enabled"]
+
+
+def test_reconcile_unknown_requires_tty_and_blocks_next_call(tmp_path, monkeypatch, capsys):
+    from datetime import datetime
+    from io import StringIO
+    from career_radar.bridge.execution_budget import CallKind, LimitsV2
+    from career_radar.bridge.execution_store import TaskExecutionStore
+
+    class TTY(StringIO):
+        def isatty(self):
+            return True
+
+    store = tmp_path / "budget-store"
+    policy = LimitsV2(
+        max_calls_total=3,
+        max_calls_per_kind={kind.value: 3 for kind in CallKind},
+    )
+    TaskExecutionStore(store).create("15-9", policy, datetime.now().astimezone())
+    TaskExecutionStore(store).reserve_call("15-9", "interrupted", CallKind.IMPLEMENT, datetime.now().astimezone())
+
+    monkeypatch.setattr(implementer_cli.sys, "stdin", StringIO("MARK UNKNOWN 15-9 interrupted\\n"))
+    monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
+    assert main(["reconcile-unknown", "15-9", "interrupted", "--store", str(store)]) == 2
+
+    monkeypatch.setattr(implementer_cli.sys, "stdin", TTY("MARK UNKNOWN 15-9 interrupted\\n"))
+    monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
+    assert main(["reconcile-unknown", "15-9", "interrupted", "--store", str(store)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["call_marked_unknown"] is True
+    assert result["future_claude_calls_blocked"] is True
