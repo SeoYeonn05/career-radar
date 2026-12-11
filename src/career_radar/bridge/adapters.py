@@ -144,18 +144,6 @@ def fetch_pr_review_context(repo: str, pr_number: int) -> str:
             "refusing a partial review"
         )
 
-    # The PR diff endpoint is live, not pinned to the earlier metadata response.
-    # Re-read the PR and fail closed if its head moved while the diff was fetched.
-    confirm_out = _run(
-        ["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"],
-        input_text=None,
-        timeout=GH_TIMEOUT_SECONDS,
-    ).strip().strip('"')
-    if confirm_out != head_sha:
-        raise AdapterError(
-            f"PR #{pr_number} HEAD changed while its diff was being fetched; retry on the next poll"
-        )
-
     try:
         runs_out = _run(
             [
@@ -185,6 +173,17 @@ def fetch_pr_review_context(repo: str, pr_number: int) -> str:
         actions = {"lookup": "ok", "head_sha": head_sha, "runs": runs}
     except (AdapterError, json.JSONDecodeError, ValueError, AttributeError) as exc:
         actions = {"lookup": "unavailable", "head_sha": head_sha, "reason": str(exc)}
+
+    # Confirm after every read so metadata, diff, and Actions all describe one stable HEAD.
+    confirm_out = _run(
+        ["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"],
+        input_text=None,
+        timeout=GH_TIMEOUT_SECONDS,
+    ).strip().strip('"')
+    if confirm_out != head_sha:
+        raise AdapterError(
+            f"PR #{pr_number} HEAD changed while review context was being fetched; retry on the next poll"
+        )
 
     summary = {
         "number": pr_number,
