@@ -542,6 +542,38 @@ test("a composer that never empties is unconfirmed even if the token is visible"
   assert.deepEqual(out, { sent: false, composerCleared: false });
 });
 
+test("a needs-attention delivery can be marked sent only by explicit resolution", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", note: "ambiguous" } },
+  });
+  assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), true);
+  assert.equal(outboxOf(store)["5:1"].status, "sent");
+  assert.equal(outboxOf(store)["5:1"].sentAt, NOW);
+  assert.ok(outboxOf(store)["5:1"].note.includes("직접 확인"));
+  assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), false);
+});
+
+test("a needs-attention delivery can be requeued only after an explicit resolution", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", note: "ambiguous" } },
+  });
+  assert.equal(core.retryNeedsAttention(store, "5:1"), true);
+  assert.equal(outboxOf(store)["5:1"], undefined);
+  assert.equal(stateOf(store)["5:1"], "queued");
+  assert.equal(core.retryNeedsAttention(store, "5:1"), false);
+});
+
+test("needs-attention resolution cannot overwrite sent, skipped or sending states", () => {
+  for (const status of ["sent", "skipped", "sending", "queued"]) {
+    const store = makeStore({ [core.keys.OUTBOX_KEY]: { "5:1": { status } } });
+    assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), false, status);
+    assert.equal(core.retryNeedsAttention(store, "5:1"), false, status);
+    assert.equal(outboxOf(store)["5:1"].status, status);
+  }
+});
+
 test("the auto-send switch defaults to OFF and the receiver is gated on it", () => {
   const src = fs.readFileSync(path.join(__dirname, "career_radar_bridge.user.js"), "utf8");
   assert.match(src, /GM_getValue\(AUTO_SEND_KEY, false\) === true/);
