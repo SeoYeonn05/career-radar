@@ -713,8 +713,8 @@ def test_fetch_pr_review_context_supplies_exact_head_diff_and_ci(monkeypatch: py
         calls.append({"argv": argv, **kwargs})
         if "Accept: application/vnd.github.diff" in argv:
             out = diff
-        elif ".head.sha" in argv:
-            out = head_sha + "\n"
+        elif "{head: .head.sha, base: .base.sha}" in argv:
+            out = json.dumps({"head": head_sha, "base": base_sha})
         elif f"repos/{REPO}/pulls/21" in argv:
             out = json.dumps(metadata)
         elif f"repos/{REPO}/actions/runs?head_sha={head_sha}&per_page=100" in argv:
@@ -729,7 +729,7 @@ def test_fetch_pr_review_context_supplies_exact_head_diff_and_ci(monkeypatch: py
     assert "Python tests" in context and '"conclusion": "success"' in context
     assert len(calls) == 4 and all(not call.get("shell") for call in calls)
     assert "Accept: application/vnd.github.diff" in calls[1]["argv"]
-    assert ".head.sha" in calls[3]["argv"]
+    assert "{head: .head.sha, base: .base.sha}" in calls[3]["argv"]
 
 
 # --- global single-instance lock ----------------------------------------------------------------------------
