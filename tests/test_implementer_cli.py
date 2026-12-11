@@ -95,6 +95,7 @@ def test_tty_approval_records_non_executable_intent(tmp_path, monkeypatch):
 
     monkeypatch.setattr(implementer_cli.sys, "stdin", TTY("APPROVE 15-1\n"))
     monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
+    monkeypatch.setattr(implementer_cli, "verify_workspace", lambda spec: type("R", (), {"clean": True})())
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(document()), encoding="utf-8")
     store = tmp_path / "approval-store"

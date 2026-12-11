@@ -24,7 +24,7 @@ from career_radar.bridge.execution_budget import LimitsV2
 from career_radar.bridge.execution_store import ExecutionStoreError, TaskExecutionStore
 from career_radar.bridge.local_approval import ApprovalPlan, ApprovalPromptError, request_local_approval
 from career_radar.bridge.nonce_ledger import NonceEntry, NonceLedger, NonceLedgerError
-from career_radar.bridge.workspace import WorkspaceSpec, verify_workspace
+from career_radar.bridge.workspace import WorkspaceError, WorkspaceSpec, verify_workspace
 
 
 class CliError(RuntimeError):
@@ -203,16 +203,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "approve-intent":
             plan = load_plan(args.plan)
             now = datetime.now().astimezone()
+            workspace_report = verify_workspace(
+                WorkspaceSpec(Path(plan.scope.workspace), plan.scope.repository, plan.scope.branch, plan.scope.base_sha)
+            )
+            if not workspace_report.clean:
+                raise CliError("approved workspace is not clean")
             approval_plan = ApprovalPlan(
-                plan.task_id,
-                plan.title,
-                plan.scope.repository,
-                plan.scope.branch,
-                plan.scope.base_sha,
-                plan.scope.digest(),
-                plan.expires_at,
-                plan.scope.allowed_actions,
-                "Claude host process has CLI authentication and unrestricted network; tool limits are not OS isolation.",
+                task_id=plan.task_id, title=plan.title, repository=plan.scope.repository,
+                branch=plan.scope.branch, base_sha=plan.scope.base_sha, scope_digest=plan.scope.digest(),
+                expires_at=plan.expires_at, actions=plan.scope.allowed_actions,
+                risk_notice="Claude host process has CLI authentication and unrestricted network; tool limits are not OS isolation.",
+                design_digest=plan.scope.design_digest, allow_paths=plan.scope.allow,
+                protected_paths=plan.scope.protected, test_commands=plan.scope.test_commands,
+                container_image_digest=plan.scope.container_image_digest,
+                test_network_policy=plan.scope.network_policy, claude_network_policy=plan.scope.claude_network_policy,
+                mount_policy=plan.scope.mount_policy, allowed_env_names=plan.scope.allowed_env_names,
+                limits_summary=(
+                    f"calls <= {plan.limits.max_calls_total}",
+                    f"design review {plan.limits.max_design_review_rounds}",
+                    f"implementation review {plan.limits.max_implementation_review_rounds}",
+                    f"repairs {plan.limits.max_repair_attempts}", f"{plan.limits.max_elapsed_seconds} seconds",
+                    f"${plan.limits.max_call_budget_usd:g}/call",
+                    f"${plan.limits.estimated_cost_stop_usd:g} estimated-cost stop",
+                ),
             )
             intent = request_local_approval(approval_plan, stdin=sys.stdin, stdout=sys.stdout, now=now)
             if intent is None:
@@ -252,6 +265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ApprovalIntentError,
         NonceLedgerError,
         ApprovalPromptError,
+        WorkspaceError,
         ValueError,
         OSError,
     ) as exc:
