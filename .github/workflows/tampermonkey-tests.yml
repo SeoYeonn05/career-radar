@@ -7,14 +7,16 @@ on:
       - "fix/tampermonkey-send-button-discovery"
     paths:
       - "tools/tampermonkey/**"
-      - "src/career_radar/bridge/relay.py"
+      - "src/career_radar/bridge/**"
+      - "tests/test_bridge.py"
       - "tests/test_relay.py"
       - "tests/fixtures/relay_golden.json"
       - ".github/workflows/tampermonkey-tests.yml"
   pull_request:
     paths:
       - "tools/tampermonkey/**"
-      - "src/career_radar/bridge/relay.py"
+      - "src/career_radar/bridge/**"
+      - "tests/test_bridge.py"
       - "tests/test_relay.py"
       - "tests/fixtures/relay_golden.json"
       - ".github/workflows/tampermonkey-tests.yml"
@@ -37,7 +39,7 @@ jobs:
           python-version: "3.12"
       - name: Install Python test dependencies
         run: python -m pip install -e ".[dev]"
-      - name: Run Python relay tests
-        run: python -m pytest -q tests/test_relay.py
+      - name: Run Python bridge tests
+        run: python -m pytest -q tests/test_bridge.py tests/test_relay.py
       - name: Run Tampermonkey bridge tests
         run: node --test tools/tampermonkey/career_radar_bridge.test.js
