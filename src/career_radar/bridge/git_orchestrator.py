@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from career_radar.bridge.workspace import _repository_from_remote
+from career_radar.bridge.workspace import _repo
 
 _SHA=re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _REPO=re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -60,7 +60,7 @@ def _check_workspace_identity(policy:GitActionPolicy,expected_head:str|None=None
     except OSError as exc: raise GitOrchestratorError("workspace cannot be resolved") from exc
     if actual!=root: raise GitOrchestratorError("workspace root mismatch")
     remote=_out(["git","remote","get-url","origin"],cwd=root)
-    try: repository=_repository_from_remote(remote)
+    try: repository=_repo(remote)
     except ValueError as exc: raise GitOrchestratorError("origin remote is invalid") from exc
     if repository!=policy.repository: raise GitOrchestratorError("origin repository mismatch")
     if _out(["git","branch","--show-current"],cwd=root)!=policy.task_branch: raise GitOrchestratorError("task branch mismatch")
