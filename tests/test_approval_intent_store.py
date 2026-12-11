@@ -23,35 +23,66 @@ def record(**changes):
     return ApprovalIntentRecord(**values)
 
 
-def test_save_once_load_and_non_executable_gate(tmp_path):
+def test_save_and_load_latest_non_executable_intent(tmp_path):
     store = ApprovalIntentStore(tmp_path / "private")
     path = store.save_once(record())
     loaded = store.load("15-1")
     assert path.exists()
+    assert path.suffix == ".jsonl"
     assert loaded == record()
     assert loaded.execution_permitted is False
     assert loaded.signer_status == "pending_spike_3"
     assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_duplicate_task_intent_cannot_be_overwritten(tmp_path):
+def test_same_task_can_receive_fresh_approval_without_overwriting_history(tmp_path):
+    store = ApprovalIntentStore(tmp_path / "private")
+    first = record()
+    second = record(
+        nonce="x" * 32,
+        execution_id="execution-2",
+        approved_at=NOW + timedelta(hours=5),
+        expires_at=NOW + timedelta(hours=9),
+    )
+    store.save_once(first)
+    store.save_once(second)
+    assert store.load("15-1") == second
+    assert store.records("15-1") == (first, second)
+    history = store._path("15-1").read_text(encoding="utf-8")
+    assert "execution-1" in history
+    assert "execution-2" in history
+
+
+def test_duplicate_nonce_or_execution_id_is_rejected(tmp_path):
     store = ApprovalIntentStore(tmp_path / "private")
     store.save_once(record())
     with pytest.raises(ApprovalIntentExists):
-        store.save_once(record(nonce="x" * 32, execution_id="execution-2"))
+        store.save_once(record(execution_id="execution-2"))
+    with pytest.raises(ApprovalIntentExists):
+        store.save_once(record(nonce="x" * 32))
 
 
 def test_malformed_or_wrong_identity_intent_fails_closed(tmp_path):
     store = ApprovalIntentStore(tmp_path / "private")
     path = store.save_once(record())
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text().splitlines()[-1])
     data["execution_permitted"] = True
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data) + "\n")
     path.chmod(0o600)
     with pytest.raises(ApprovalIntentError):
         store.load("15-1")
     with pytest.raises(ApprovalIntentError):
         store.load("15-2")
+
+
+def test_incomplete_tail_fails_closed(tmp_path):
+    store = ApprovalIntentStore(tmp_path / "private")
+    path = store.save_once(record())
+    with path.open("ab") as handle:
+        handle.write(b'{"partial"')
+    path.chmod(0o600)
+    with pytest.raises(ApprovalIntentError, match="incomplete"):
+        store.records("15-1")
 
 
 def test_signer_cannot_be_marked_ready_by_local_intent(tmp_path):
