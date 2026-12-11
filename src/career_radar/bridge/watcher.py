@@ -280,14 +280,15 @@ def report_dry_run(state: RepoState | None, svc: Services, reported: set[int]) -
 
 
 def report_issue(svc: Services, issue: int) -> None:
-    """Debug view of one issue thread. Read-only; ignores the operating state."""
+    """Debug view of one Issue or PR thread. Read-only; ignores the operating state."""
+    kind = "PR" if svc.issue_kind(issue) == "pr" else "Issue"
     thread = svc.fetch_thread(issue)
     answered = logic.answered_requests(thread)
     requests = [c for c in thread if logic.is_request(c)]
     for c in requests:
         note = "answered" if (issue, c.id) in answered else "UNANSWERED"
-        logger.info("Issue #%d request %d: %s (%s)", issue, c.id, note, c.url)
-    logger.info("Issue #%d: %d comment(s), %d request(s)", issue, len(thread), len(requests))
+        logger.info("%s #%d request %d: %s (%s)", kind, issue, c.id, note, c.url)
+    logger.info("%s #%d: %d comment(s), %d request(s)", kind, issue, len(thread), len(requests))
 
 
 def run_loop(
