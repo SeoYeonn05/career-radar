@@ -466,6 +466,66 @@ test("the Inbox setting accepts only a plain positive integer", () => {
 
 const instant = async () => {};
 
+function fakeSendButton({ visible = true, disabled = false, ariaDisabled = null, inPanel = false, form = null } = {}) {
+  return {
+    disabled,
+    getClientRects: () => (visible ? [{}] : []),
+    getAttribute: (name) => (name === "aria-disabled" ? ariaDisabled : null),
+    closest: (selector) => {
+      if (selector === "#cr-bridge-chatgpt-panel") return inPanel ? {} : null;
+      if (selector === "form") return form;
+      return null;
+    },
+  };
+}
+
+function fakeQueryNode(parent, matches = {}) {
+  return {
+    parentElement: parent,
+    querySelectorAll: (selector) => matches[selector] || [],
+  };
+}
+
+test("send button lookup searches the composer's form, including submit fallback", () => {
+  const form = fakeQueryNode(null);
+  const send = fakeSendButton({ form });
+  form.querySelectorAll = (selector) => selector === 'button[type="submit"]' ? [send] : [];
+  const composer = { parentElement: form, closest: (selector) => (selector === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), send);
+});
+
+test("send button lookup walks beyond eight ancestors when no form is present", () => {
+  const send = fakeSendButton();
+  const selector = 'button[aria-label*="Send"]';
+  const body = fakeQueryNode(null, { [selector]: [send] });
+  let node = body;
+  for (let i = 0; i < 12; i++) node = fakeQueryNode(node);
+  const composer = { parentElement: node, closest: () => null };
+  assert.equal(core.findSendButton(composer, { body }), send);
+});
+
+test("send button lookup ignores hidden and bridge-panel buttons, then finds a visible control", () => {
+  const selector = 'button[data-testid="send-button"]';
+  const hidden = fakeSendButton({ visible: false });
+  const panel = fakeSendButton({ inPanel: true });
+  const actual = fakeSendButton();
+  const form = fakeQueryNode(null, { [selector]: [hidden, panel, actual] });
+  actual.closest = (name) => (name === "form" ? form : null);
+  const composer = { parentElement: form, closest: (name) => (name === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), actual);
+});
+
+test("send button lookup preserves a disabled result only when no enabled control exists", () => {
+  const selector = 'button[data-testid="send-button"]';
+  const disabled = fakeSendButton({ ariaDisabled: "true" });
+  const form = fakeQueryNode(null, { [selector]: [disabled] });
+  disabled.closest = (name) => (name === "form" ? form : null);
+  const composer = { parentElement: form, closest: (name) => (name === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), disabled);
+});
+
+
+
 test("delivery is confirmed only when the composer is empty AND the token is on the page", async () => {
   let ticks = 0;
   const read = { composer: () => (ticks++ < 2 ? "typed text" : ""), page: () => (ticks > 3 ? "... CRB-token ..." : "other") };
