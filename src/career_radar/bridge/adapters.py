@@ -176,13 +176,21 @@ def fetch_pr_review_context(repo: str, pr_number: int) -> str:
 
     # Confirm after every read so metadata, diff, and Actions all describe one stable HEAD.
     confirm_out = _run(
-        ["gh", "api", f"repos/{repo}/pulls/{pr_number}", "--jq", ".head.sha"],
+        [
+            "gh", "api", f"repos/{repo}/pulls/{pr_number}",
+            "--jq", "{head: .head.sha, base: .base.sha}",
+        ],
         input_text=None,
         timeout=GH_TIMEOUT_SECONDS,
-    ).strip().strip('"')
-    if confirm_out != head_sha:
+    )
+    try:
+        confirmed = json.loads(confirm_out)
+    except json.JSONDecodeError as exc:
+        raise AdapterError(f"GitHub returned invalid PR revision metadata for #{pr_number}") from exc
+    if confirmed != {"head": head_sha, "base": base_sha}:
         raise AdapterError(
-            f"PR #{pr_number} HEAD changed while review context was being fetched; retry on the next poll"
+            f"PR #{pr_number} base or HEAD changed while review context was being fetched; "
+            "retry on the next poll"
         )
 
     summary = {
