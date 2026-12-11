@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.scripts]
+career-radar-implementer = "career_radar.bridge.implementer_cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest"]
 
