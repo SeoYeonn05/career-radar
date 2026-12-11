@@ -1067,6 +1067,22 @@ test("restore: removes only the skipped record and the item is queued again", ()
   assert.equal(core.restoreItem(store, "5:1"), false);       // nothing left to restore
 });
 
+test("a needs_attention inbox item can be skipped without sending and restored to the queue", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", owner: "tab", attemptedAt: NOW, note: "ambiguous" } },
+  });
+  const beforeInbox = snapshot(store, core.keys.INBOX_KEY);
+  assert.equal(core.skipItem(store, "5:1", NOW), true);
+  assert.equal(outboxOf(store)["5:1"].status, "skipped");
+  assert.equal(outboxOf(store)["5:1"].owner, "tab");
+  assert.deepEqual(stateOf(store), { "5:1": "skipped", "5:2": "queued" });
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), []).key, "5:2");
+  assert.equal(snapshot(store, core.keys.INBOX_KEY), beforeInbox);
+  assert.equal(core.restoreItem(store, "5:1"), true);
+  assert.deepEqual(stateOf(store), { "5:1": "queued", "5:2": "queued" });
+});
+
 test("a skipped item is never chosen for sending and cannot be claimed", () => {
   const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)] });
   core.skipItem(store, "5:1", NOW);
@@ -1084,18 +1100,22 @@ test("an item that is already claimed is not skipped (no overwrite of a claim)",
   assert.equal(outboxOf(store)["5:1"].status, "sending");
 });
 
-test("skip is refused unless the effective status is queued", () => {
+test("skip rejects sent, sending, skipped and legacy attention items, but permits inbox needs_attention", () => {
   const legacy = [legacyItem(1, "sent", { sentAt: NOW }), legacyItem(2, "needs_attention"), legacyItem(3, "sending"), { key: "broken", status: "queued" }];
   const store = makeStore({
     [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(4), inboxEntry(5), inboxEntry(6)],
     [core.keys.LEGACY_QUEUE_KEY]: legacy,
-    [core.keys.OUTBOX_KEY]: { "5:4": { status: "sent", sentAt: NOW }, "5:5": { status: "needs_attention" }, "5:6": { status: "skipped", skippedAt: NOW } },
+    [core.keys.OUTBOX_KEY]: { "5:4": { status: "sent", sentAt: NOW }, "5:5": { status: "needs_attention", owner: "tab", attemptedAt: NOW }, "5:6": { status: "skipped", skippedAt: NOW } },
   });
-  const before = snapshot(store, core.keys.OUTBOX_KEY);
-  for (const key of ["5:1", "5:2", "5:3", "5:4", "5:5", "5:6", "legacy-unverified:3:broken", "broken", "9:9"]) {
+  for (const key of ["5:1", "5:2", "5:3", "5:4", "5:6", "legacy-unverified:3:broken", "broken", "9:9"]) {
+    const before = snapshot(store, core.keys.OUTBOX_KEY);
     assert.equal(core.skipItem(store, key, NOW), false, key);
+    assert.equal(snapshot(store, core.keys.OUTBOX_KEY), before);
   }
-  assert.equal(snapshot(store, core.keys.OUTBOX_KEY), before);
+  assert.equal(core.skipItem(store, "5:5", NOW), true);
+  assert.equal(outboxOf(store)["5:5"].status, "skipped");
+  assert.equal(outboxOf(store)["5:5"].owner, "tab");               // retain delivery diagnostics
+  assert.equal(outboxOf(store)["5:5"].skippedAt, NOW);
   for (const rec of [{ status: "sent" }, { status: "sending" }, { status: "needs_attention" }]) {
     const st = makeStore({ [core.keys.OUTBOX_KEY]: { "5:1": rec } });
     assert.equal(core.restoreItem(st, "5:1"), false);          // restore only undoes a skip
