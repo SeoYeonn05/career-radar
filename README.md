@@ -68,7 +68,7 @@ A trusted Claude review comment (`[CR-CLAUDE-REVIEW]` as the first line, on a pl
 - `src/career_radar/bridge/relay_action.py` reads the event JSON **from a file** (the comment text is never put into a shell command). It relays only if the comment is on a plain Issue (not a PR), its first line is exactly `[CR-CLAUDE-REVIEW]`, the author association is `OWNER`/`MEMBER`/`COLLABORATOR`, it is not on the Inbox issue itself, and it is not a `[CR-CHATGPT-REVIEW]` request. Anything malformed or ambiguous is skipped (fail closed).
 - Event ID = the original comment ID. A per-comment `concurrency` group serialises runs, and before posting the action looks for an existing copy of that comment **authored by `github-actions[bot]`**, so a re-run does not post twice.
 - The Inbox copy format is defined in `src/career_radar/bridge/relay.py` and checked against the script by `tests/fixtures/relay_golden.json`.
-- The Inbox is identified by that body line, not only by its number: a wrongly configured `RELAY_INBOX_ISSUE` fails with a configuration error before anything is read or posted. The script checks the same line when you press **Inbox 번호 설정** and when it starts monitoring.
+- The Inbox is identified by that body line, not only by its number: a wrongly configured `RELAY_INBOX_ISSUE` fails with a configuration error before anything is read or posted. The script checks the same line when you press **Inbox 번호 설정** and on the first poll after every page load (even when a saved cursor exists) or Inbox-number change.
 - The workflow reads the Inbox number from the repository variable `RELAY_INBOX_ISSUE`. If it is missing or invalid the run **fails with a clear error** (nothing is posted, nothing is dropped; fix the variable and re-run the failed run).
 
 ### Setup order

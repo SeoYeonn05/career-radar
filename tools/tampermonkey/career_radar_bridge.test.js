@@ -345,6 +345,84 @@ test("inboxIssueProblem accepts only the open issue carrying the identifier line
   for (const bad of [null, {}, { ...ok, number: 14 }, { ...ok, state: "closed" }, { ...ok, pull_request: {} }, { ...ok, body: "" }]) assert.notEqual(core.inboxIssueProblem(bad, 13), null);
 });
 
+// A restart: STATE_KEY already holds Inbox #13 and a cursor, but the new script instance has verified nothing.
+const storedState = () => ({ schema: 3, inbox: INBOX_NUMBER, cursor: iso(2), seen: {} });
+const commentsCalls = (gh) => gh.urls.filter((u) => u.includes("/comments"));
+const issueCalls = (gh) => gh.urls.filter((u) => u.endsWith(`/issues/${INBOX_NUMBER}`));
+
+test("restart with a stored cursor: the identifier is checked first, then comments are read", async () => {
+  const gh = makeGithub();
+  await gh.add(sourceOf(3));
+  const store = makeStore({ [STATE_KEY]: storedState() });
+  const result = await monitorFor(gh, store).pollOnce();
+  assert.equal(result.initialized, false);
+  assert.equal(result.added, 1);
+  assert.equal(gh.urls.indexOf(issueCalls(gh)[0]), 0, "the issue body is requested before anything else");
+  assert.ok(commentsCalls(gh).length >= 1);
+});
+
+test("restart with a stored cursor and no identifier: error, 0 comments calls, 0 storage writes", async () => {
+  for (const body of ["ordinary issue", null, "x <!-- cr-relay-inbox:v1 -->"]) {
+    const gh = makeGithub();
+    await gh.add(sourceOf(3));
+    gh.inboxIssue = { number: INBOX_NUMBER, state: "open", body };
+    const store = makeStore({ [STATE_KEY]: storedState() });
+    let writes = 0;
+    const realSet = store.set;
+    store.set = (k, v) => { writes++; realSet(k, v); };
+    await assert.rejects(monitorFor(gh, store).pollOnce(), /Relay Inbox 설정 오류/);
+    assert.equal(commentsCalls(gh).length, 0);
+    assert.equal(writes, 0);
+    assert.deepEqual(store.get(STATE_KEY), storedState());
+    assert.equal(store.data.has(INBOX_KEY), false);
+  }
+});
+
+test("a verified Inbox number is not re-verified by the same instance, but a new instance or a new number is", async () => {
+  const gh = makeGithub();
+  await gh.add(sourceOf(1));
+  const store = makeStore();
+  const monitor = monitorFor(gh, store);
+  await monitor.pollOnce();
+  await monitor.pollOnce();
+  await monitor.pollOnce();
+  assert.equal(issueCalls(gh).length, 1);
+  await monitorFor(gh, store).pollOnce();                      // "page reload"
+  assert.equal(issueCalls(gh).length, 2);
+  // changed number: the setting is read on every poll
+  let number = INBOX_NUMBER;
+  const seen = [];
+  const switching = core.createMonitor({
+    get: store.get, set: store.set, now: store.now, inboxNumber: () => number,
+    request: async (url) => {
+      seen.push(url);
+      if (url.endsWith("/issues/14")) return { status: 200, headers: {}, body: JSON.stringify({ number: 14, state: "open", body: "<!-- cr-relay-inbox:v1 -->" }) };
+      if (url.includes("/comments")) return { status: 200, headers: {}, body: "[]" };
+      return gh.request(url);
+    },
+  });
+  await switching.pollOnce();
+  number = 14;
+  await switching.pollOnce();
+  number = 14;
+  await switching.pollOnce();
+  assert.equal(seen.filter((u) => u.endsWith("/issues/14")).length, 1);
+  assert.equal(seen.filter((u) => u.endsWith("/issues/13")).length, 1);
+  number = INBOX_NUMBER;
+  await switching.pollOnce();
+  assert.equal(seen.filter((u) => u.endsWith("/issues/13")).length, 2, "switching back is verified again");
+});
+
+test("a failed verification is retried on the next poll, not remembered as verified", async () => {
+  const gh = makeGithub();
+  gh.inboxIssue = { number: INBOX_NUMBER, state: "open", body: "nope" };
+  const monitor = monitorFor(gh, makeStore());
+  await assert.rejects(monitor.pollOnce(), /설정 오류/);
+  gh.inboxIssue = { number: INBOX_NUMBER, state: "open", body: "<!-- cr-relay-inbox:v1 -->" };
+  await monitor.pollOnce();
+  assert.ok(commentsCalls(gh).length >= 1);
+});
+
 test("manual and timed polls both obey the monitor lease", async () => {
   const gh = makeGithub();
   await gh.add(sourceOf(1));

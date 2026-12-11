@@ -530,6 +530,7 @@
 
   function createMonitor(deps) {
     var rate = {};
+    var verifiedInbox = null;     // Inbox number verified by this instance
 
     function noteRate(headers) {
       var remaining = headers["x-ratelimit-remaining"];
@@ -556,14 +557,17 @@
     async function pollOnce() {
       var inboxNumber = deps.inboxNumber();
       if (!inboxNumber) return { idle: true, added: 0, rejected: 0, initialized: false };
-      var state = deps.get(STATE_KEY, null);
-      var initial = !state || state.schema !== 3 || state.inbox !== inboxNumber;
-      if (initial) {
-        state = { schema: 3, inbox: inboxNumber, cursor: null, seen: {} };
+      // A stored cursor is no proof: the first poll of every script instance, and every changed
+      // number, must see the identifier line first. On failure nothing is read or written.
+      if (verifiedInbox !== inboxNumber) {
         var problem = inboxIssueProblem(await api("/repos/" + FULL + "/issues/" + inboxNumber), inboxNumber);
-        if (problem) throw new Error("Relay Inbox 설정 오류: " + problem);   // nothing is read or written
+        if (problem) throw new Error("Relay Inbox 설정 오류: " + problem);
+        verifiedInbox = inboxNumber;
       }
       migrateInbox({ get: deps.get, set: deps.set });
+      var state = deps.get(STATE_KEY, null);
+      var initial = !state || state.schema !== 3 || state.inbox !== inboxNumber;
+      if (initial) state = { schema: 3, inbox: inboxNumber, cursor: null, seen: {} };
       var since = state.cursor ? isoOf(Date.parse(state.cursor) - OVERLAP_MS) : isoOf(deps.now() - INITIAL_LOOKBACK_MS);
       var raw = await scanInbox(function (page) {
         return api("/repos/" + FULL + "/issues/" + inboxNumber + "/comments?per_page=" + PER_PAGE + "&page=" + page + "&since=" + encodeURIComponent(since));
