@@ -48,7 +48,9 @@ async function renderRelay(source, { truncated = false } = {}) {
 const sourceOf = (n, over = {}) => {
   const base = { repo: FULL, issue: 5, comment_id: 1000 + n, author: "SeoYeonn05", association: "OWNER", created_at: iso(n), body: `${CLAUDE}\n\nbody ${n}` };
   const s = { ...base, ...over };
-  s.url = `https://github.com/${s.repo}/issues/${s.issue}#issuecomment-${s.comment_id}`;
+  const route = s.urlKind === "pull" ? "pull" : "issues";
+  delete s.urlKind;
+  s.url = `https://github.com/${s.repo}/${route}/${s.issue}#issuecomment-${s.comment_id}`;
   return s;
 };
 
@@ -125,6 +127,16 @@ test("a valid bot-authored copy in the configured Inbox becomes a queue candidat
   assert.equal(c.relay.inboxCommentId, 5001);
 });
 
+test("PR comment URLs are accepted and retain the original PR link", async () => {
+  const source = sourceOf(2, { urlKind: "pull" });
+  const text = await renderRelay(source);
+  const parsed = await core.parseRelayText(text);
+  assert.ok(parsed);
+  assert.equal(parsed.meta.url, `https://github.com/${FULL}/pull/5#issuecomment-1002`);
+  const candidate = await core.parseRelayComment(await botItem(2, { body: text }), INBOX_NUMBER);
+  assert.equal(candidate.url, source.url);
+});
+
 test("forged or misplaced copies are rejected", async () => {
   const good = await botItem(1);
   const rejects = [
@@ -139,7 +151,7 @@ test("forged or misplaced copies are rejected", async () => {
     { ...good, body: good.body.replace("body 1", "body 2") },                        // hash mismatch
     { ...good, body: good.body.replace("OWNER", "NONE") },
     { ...good, body: good.body.replace(FULL, "evil/repo").replace(new RegExp(FULL.replace("/", "\\/"), "g"), "evil/repo") },
-    { ...good, body: good.body.replace("/issues/5#", "/pull/5#") },
+    { ...good, body: good.body.replace("/issues/5#", "/issues/6#") },
     { ...good, body: good.body.replace(CLAUDE, "[CR-CHATGPT-REVIEW]") },
     { ...good, body: good.body.replace("cr-relay:v1", "cr-relay:v9") },
     { ...good, body: "" }, { ...good, body: null }, { ...good, id: "x" }, null, "str",
