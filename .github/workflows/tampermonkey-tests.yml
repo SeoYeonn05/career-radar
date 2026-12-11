@@ -1,6 +1,14 @@
 name: Tampermonkey Bridge Tests
 
 on:
+  push:
+    branches:
+      - main
+      - "fix/tampermonkey-send-button-discovery"
+    paths:
+      - "tools/tampermonkey/**"
+      - "tests/fixtures/relay_golden.json"
+      - ".github/workflows/tampermonkey-tests.yml"
   pull_request:
     paths:
       - "tools/tampermonkey/**"
