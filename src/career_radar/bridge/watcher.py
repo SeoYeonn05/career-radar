@@ -49,7 +49,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_REPO = "SeoYeonn05/career-radar"
 MIN_INTERVAL_SECONDS = 5
 KST = ZoneInfo("Asia/Seoul")
-MAX_ISSUE_ATTEMPTS = 3  # Claude attempts per issue until --resume-issue
+MAX_REQUEST_ATTEMPTS = 3  # attempts for one request after an interrupted run
 MAX_DAILY_ATTEMPTS = 20  # Claude attempts per KST day, whole repository
 EMPTY_CURSOR = Cursor("1970-01-01T00:00:00Z", 0)
 
@@ -167,26 +167,28 @@ def _finish(state: RepoState, svc: Services, rid: int, status: str, why: str) ->
         logger.error("Could not save state after request %d: %s", rid, exc)
 
 
-def _reserve_attempt(state: RepoState, svc: Services, issue: int) -> str | None:
-    """Count a Claude attempt and persist it BEFORE Claude runs. Returns a blocker or None."""
+def _reserve_attempt(state: RepoState, svc: Services, rid: int, req: Request) -> str | None:
+    """Count a request attempt and persist it BEFORE Claude runs. Returns a blocker or None."""
+    issue = req.issue
     today = svc.now().astimezone(KST).date().isoformat()
     if state.daily_date != today:
         state.daily_date, state.daily_count = today, 0
     if state.daily_count >= MAX_DAILY_ATTEMPTS:
         return "daily"
-    if state.issue_attempts.get(issue, 0) >= MAX_ISSUE_ATTEMPTS:
-        return "issue"
+    if req.attempts >= MAX_REQUEST_ATTEMPTS:
+        return "request"
     state.daily_count += 1
     state.issue_attempts[issue] = state.issue_attempts.get(issue, 0) + 1
+    req.attempts += 1
     try:
         svc.save(state)
     except OSError as exc:
         state.daily_count -= 1
         state.issue_attempts[issue] -= 1
+        req.attempts -= 1
         logger.error("Could not reserve the Claude attempt, not running Claude: %s", exc)
         return "save"
     return None
-
 
 def process_one(state: RepoState, svc: Services) -> None:
     """Work through pending requests oldest first; run Claude for at most one."""
@@ -216,14 +218,14 @@ def process_one(state: RepoState, svc: Services) -> None:
         if (req.issue, rid) in logic.answered_requests(thread):
             _finish(state, svc, rid, HANDLED, "reply already exists")
             continue
-        blocker = _reserve_attempt(state, svc, req.issue)
+        blocker = _reserve_attempt(state, svc, rid, req)
         if blocker == "daily":
             logger.warning("Daily limit (%d) reached; requests stay pending", MAX_DAILY_ATTEMPTS)
             return
-        if blocker == "issue":
+        if blocker == "request":
             logger.warning(
-                "Issue #%d reached %d attempts; request %d stays pending (use --resume-issue %d)",
-                req.issue, MAX_ISSUE_ATTEMPTS, rid, req.issue,
+                "Request %d reached %d attempts; it stays pending (use --resume-issue %d)",
+                rid, MAX_REQUEST_ATTEMPTS, req.issue,
             )
             continue
         if blocker == "save":
@@ -325,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init-baseline", action="store_true", help="create the repository baseline and exit")
     parser.add_argument("--include-past", type=int, nargs="+", default=[], metavar="ID",
                         help="with --init-baseline: past request comment ids to process")
-    parser.add_argument("--resume-issue", type=int, help="reset the Claude attempt counter of an issue and exit")
+    parser.add_argument("--resume-issue", type=int, help="reset attempts for pending requests on an issue and exit")
     args = parser.parse_args(argv)
     if args.interval < MIN_INTERVAL_SECONDS:
         parser.error(f"--interval must be at least {MIN_INTERVAL_SECONDS} seconds")
@@ -372,8 +374,16 @@ def _dispatch(args: argparse.Namespace, svc: Services) -> int:
         if state is None:
             raise StateError("no baseline yet; run --init-baseline first")
         state.issue_attempts[args.resume_issue] = 0
+        reset = 0
+        for request in state.requests.values():
+            if request.issue == args.resume_issue and request.status == PENDING:
+                if request.attempts:
+                    reset += 1
+                request.attempts = 0
         svc.save(state)
-        logger.info("Attempt counter for issue #%d reset to 0", args.resume_issue)
+        logger.info(
+            "Issue #%d: reset attempts for %d pending request(s)", args.resume_issue, reset
+        )
     else:
         run_loop(svc, args.state_file, args.interval, args.execute, args.once)
     return 0
