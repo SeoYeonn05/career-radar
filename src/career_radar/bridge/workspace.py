@@ -1,6 +1,6 @@
 """Read-only verification of the exact task-specific Git workspace."""
 from __future__ import annotations
-import re,subprocess
+import os,re,subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,7 +40,10 @@ def _git(root:Path,args:tuple[str,...],timeout:int)->str:
 def verify_workspace(spec:WorkspaceSpec,*,timeout_seconds:int=10)->WorkspaceReport:
     if isinstance(timeout_seconds,bool) or not isinstance(timeout_seconds,int) or not 1<=timeout_seconds<=60: raise ValueError("timeout_seconds must be 1..60")
     try:
+        lexical=Path(os.path.abspath(spec.root))
         expected=spec.root.resolve(strict=True)
+        if expected!=lexical:
+            raise WorkspaceError("workspace root must use its canonical resolved path")
         if not expected.is_dir(): raise WorkspaceError("workspace root is not a directory")
     except OSError as exc: raise WorkspaceError("workspace root does not exist") from exc
     actual=Path(_git(expected,("rev-parse","--show-toplevel"),timeout_seconds).strip())
@@ -52,5 +55,5 @@ def verify_workspace(spec:WorkspaceSpec,*,timeout_seconds:int=10)->WorkspaceRepo
     if branch!=spec.branch: raise WorkspaceError("workspace_mismatch: branch differs")
     head=_git(expected,("rev-parse","HEAD"),timeout_seconds).strip()
     if not _SHA.fullmatch(head) or head!=spec.base_sha: raise WorkspaceError("workspace_mismatch: base SHA differs")
-    if _git(expected,("status","--porcelain=v2","-z","--untracked-files=all"),timeout_seconds): raise WorkspaceError("workspace_mismatch: worktree is dirty")
+    if _git(expected,("status","--porcelain=v2","-z","--untracked-files=all","--ignored=traditional"),timeout_seconds): raise WorkspaceError("workspace_mismatch: worktree is dirty")
     return WorkspaceReport(expected,spec.repository,branch,head,True)
