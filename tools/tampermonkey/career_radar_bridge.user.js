@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.3.0
+// @version      0.3.2
 // @description  Watches only the Career Radar Relay Inbox issue and forwards its Claude review copies to one selected ChatGPT conversation. Auto-send is OFF until you enable it.
 // @match        https://chatgpt.com/*
 // @grant        GM_getValue
@@ -425,17 +425,28 @@
     return true;
   }
 
-  // Receiver side, only from an explicit click. Records "skipped" in the outbox for an item whose
-  // effective status is "queued" (inbox or not-yet-migrated legacy item). Inbox and legacy queue are
-  // never touched. Refuses when any outbox record exists, so it cannot overwrite a claim.
+  // Receiver side, only from an explicit click. A queued item may be skipped before delivery;
+  // a needs_attention item may be skipped only when its inbox record is present and the outbox
+  // still says needs_attention. Existing delivery metadata is retained; no timer invokes this.
   function skipItem(store, key, nowIso) {
     var inbox = asArray(store.get(INBOX_KEY, []));
     var outbox = asMap(store.get(OUTBOX_KEY, {}));
     var entry = effectiveQueue(inbox, outbox, asArray(store.get(LEGACY_QUEUE_KEY, [])))
       .filter(function (e) { return e.key === key; })[0];
-    if (!entry || entry.status !== "queued" || outbox[key]) return false;
-    if (entry.source !== "inbox" && entry.source !== "legacy") return false;
-    outbox[key] = { status: "skipped", skippedAt: nowIso, note: "사용자가 직접 건너뜀 (" + nowIso + ")" };
+    if (!entry) return false;
+    if (entry.status === "queued") {
+      if (outbox[key]) return false;
+      if (entry.source !== "inbox" && entry.source !== "legacy") return false;
+    } else if (entry.status === "needs_attention") {
+      if (entry.source !== "inbox" || !outbox[key] || outbox[key].status !== "needs_attention") return false;
+    } else {
+      return false;
+    }
+    outbox[key] = Object.assign({}, outbox[key] || {}, {
+      status: "skipped",
+      skippedAt: nowIso,
+      note: "사용자가 직접 건너뜀 (" + nowIso + ")"
+    });
     store.set(OUTBOX_KEY, outbox);
     var again = asMap(store.get(OUTBOX_KEY, {}));
     return !!again[key] && again[key].status === "skipped";
@@ -446,6 +457,29 @@
   function restoreItem(store, key) {
     var outbox = asMap(store.get(OUTBOX_KEY, {}));
     if (!outbox[key] || outbox[key].status !== "skipped") return false;
+    delete outbox[key];
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
+  // Resolve an ambiguous delivery only after an explicit user choice in the queue preview.
+  // These operations are intentionally never called by timers or storage listeners.
+  function markNeedsAttentionSent(store, key, sentAt) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var record = outbox[key];
+    if (!record || record.status !== "needs_attention") return false;
+    outbox[key] = Object.assign({}, record, {
+      status: "sent",
+      sentAt: sentAt,
+      note: "사용자가 ChatGPT 대화에서 전송 완료를 직접 확인함."
+    });
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
+  function retryNeedsAttention(store, key) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    if (!outbox[key] || outbox[key].status !== "needs_attention") return false;
     delete outbox[key];
     store.set(OUTBOX_KEY, outbox);
     return true;
@@ -620,6 +654,57 @@
     return { pollOnce: pollOnce, pollIfLeader: pollIfLeader, holdsLease: holdsLease, rate: rate };
   }
 
+  // Find the send control associated with the active composer. Prefer the composer's own
+  // form, then walk every ancestor (the old fixed eight-level walk missed deeper DOM layouts).
+  // In a form-less layout, only semantic send controls are accepted; generic submit buttons
+  // are never searched globally, to avoid clicking an unrelated form.
+  function findSendButton(el, doc) {
+    if (!el || !doc) return null;
+
+    var form = typeof el.closest === "function" ? el.closest("form") : null;
+    var semanticSelectors = [
+      'button[data-testid="send-button"]',
+      'button[data-testid*="send"]',
+      'button[aria-label="보내기"]',
+      'button[aria-label="Send"]',
+      'button[aria-label="프롬프트 보내기"]',
+      'button[aria-label="Send prompt"]',
+      'button[aria-label*="보내기"]',
+      'button[aria-label*="Send"]'
+    ];
+
+    function search(container, expectedForm, includeSubmit) {
+      if (!container || typeof container.querySelectorAll !== "function") return null;
+      var selectors = semanticSelectors.slice();
+      if (includeSubmit) selectors.push('button[type="submit"]');
+      var disabledFallback = null;
+      for (var i = 0; i < selectors.length; i++) {
+        var candidates = container.querySelectorAll(selectors[i]);
+        for (var j = 0; j < candidates.length; j++) {
+          var candidate = candidates[j];
+          if (!candidate || typeof candidate.getClientRects !== "function" || !candidate.getClientRects().length) continue;
+          if (typeof candidate.closest === "function" && candidate.closest("#cr-bridge-chatgpt-panel")) continue;
+          if (expectedForm && typeof candidate.closest === "function" && candidate.closest("form") !== expectedForm) continue;
+          var ariaDisabled = typeof candidate.getAttribute === "function" && candidate.getAttribute("aria-disabled") === "true";
+          if (candidate.disabled !== true && !ariaDisabled) return candidate;
+          if (!disabledFallback) disabledFallback = candidate;
+        }
+      }
+      return disabledFallback;
+    }
+
+    if (form) return search(form, form, true);
+
+    var node = el.parentElement;
+    while (node) {
+      var found = search(node, null, false);
+      if (found) return found;
+      if (doc.body && node === doc.body) break;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
   // ---------- delivery confirmation ----------
 
   // After clicking send: "sent" only when the composer is empty AND the unique delivery token is
@@ -653,6 +738,7 @@
     parseInboxSetting: parseInboxSetting,
     inboxIssueProblem: inboxIssueProblem,
     confirmDelivery: confirmDelivery,
+    findSendButton: findSendButton,
     releaseClaim: releaseClaim,
     pruneInbox: pruneInbox,
     pruneOutbox: pruneOutbox,
@@ -667,6 +753,8 @@
     nextQueued: nextQueued,
     skipItem: skipItem,
     restoreItem: restoreItem,
+    markNeedsAttentionSent: markNeedsAttentionSent,
+    retryNeedsAttention: retryNeedsAttention,
     claim: claim,
     finishDelivery: finishDelivery,
     reapStale: reapStale,
@@ -942,15 +1030,20 @@
         }
         // Buttons exist only on explicit-click actions; rendering itself never changes anything.
         var canSkip = row.status === "queued" && row.valid && (row.source === "inbox" || row.source === "legacy");
+        var canSkipAttention = row.status === "needs_attention" && row.valid && row.source === "inbox";
         var canRestore = row.status === "skipped";
-        if (canSkip || canRestore) {
+        var canResolveAttention = row.status === "needs_attention" && row.source === "inbox";
+        if (canSkip || canSkipAttention || canRestore) {
           var action = document.createElement("button");
           action.type = "button";
-          action.textContent = canSkip ? "건너뛰기" : "대기열로 복구";
+          action.textContent = canRestore ? "대기열로 복구" : "건너뛰기";
           action.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
           action.addEventListener("click", function () {
-            if (canSkip) {
-              if (!window.confirm("이 댓글을 ChatGPT로 전달하지 않고 건너뜁니다. (나중에 복구할 수 있습니다)")) return;
+            if (canSkip || canSkipAttention) {
+              var message = canSkipAttention
+                ? "이 댓글은 전송 여부를 확인할 수 없는 상태입니다. 건너뛰면 자동 전송하지 않으며, 나중에 대기열로 복구할 수 있습니다. 건너뛸까요?"
+                : "이 댓글을 ChatGPT로 전달하지 않고 건너뜁니다. (나중에 복구할 수 있습니다)";
+              if (!window.confirm(message)) return;
               skipItem(store, row.key, new Date().toISOString());
             } else {
               restoreItem(store, row.key);
@@ -959,6 +1052,38 @@
             renderPreview(true);
           });
           box.appendChild(action);
+        }
+        if (canResolveAttention) {
+          var sentAction = document.createElement("button");
+          sentAction.type = "button";
+          sentAction.textContent = "전송 완료로 표시";
+          sentAction.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+          sentAction.addEventListener("click", function () {
+            if (!window.confirm("현재 ChatGPT 대화에서 이 메시지가 실제로 전송된 것을 확인했나요? 확인한 경우에만 완료로 표시합니다.")) return;
+            markNeedsAttentionSent(store, row.key, new Date().toISOString());
+            render();
+            renderPreview(true);
+          });
+          box.appendChild(sentAction);
+
+          var retryAction = document.createElement("button");
+          retryAction.type = "button";
+          retryAction.textContent = "재전송 허용";
+          retryAction.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+          retryAction.addEventListener("click", function () {
+            if (!window.confirm("이 메시지가 아직 전송되지 않았고, 입력창의 남은 내용을 직접 비웠는지 확인했나요? 확인하면 대기열로 돌려 자동 전송을 다시 시도합니다.")) return;
+            var activeComposer = composer();
+            if (activeComposer && readComposer(activeComposer).trim()) {
+              status.textContent = "입력창에 내용이 남아 있습니다. 중복 전송 방지를 위해 먼저 직접 비운 뒤 다시 시도해 주세요.";
+              return;
+            }
+            if (retryNeedsAttention(store, row.key)) {
+              render();
+              renderPreview(true);
+              status.textContent = "재전송 대기열로 복구했습니다. 자동 전송이 켜져 있으면 다음 확인 때 다시 시도합니다.";
+            }
+          });
+          box.appendChild(retryAction);
         }
         previewBox.appendChild(box);
       });
@@ -1054,21 +1179,8 @@
       return null;
     }
 
-    // Search outward from the composer so the lookup does not rely on one container attribute.
     function sendButton() {
-      var el = composer();
-      var selectors = [
-        'button[data-testid="send-button"]', 'button[aria-label="보내기"]', 'button[aria-label="Send"]',
-        'button[aria-label="프롬프트 보내기"]', 'button[aria-label="Send prompt"]', 'button[type="submit"]'
-      ];
-      var node = el;
-      for (var depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-        for (var i = 0; i < selectors.length; i++) {
-          var found = node.querySelector(selectors[i]);
-          if (found && !found.closest("#cr-bridge-chatgpt-panel")) return found;
-        }
-      }
-      return null;
+      return findSendButton(composer(), document);
     }
 
     function generating() {
@@ -1170,7 +1282,7 @@
         "현재 경로: " + location.pathname + (isConversationPath(location.pathname) ? "" : " (저장된 대화가 아님)"),
         "수신 대상: " + (target || "미지정") + (target && !isConversationPath(target) ? " (유효하지 않음)" : "") + (selected() ? " · 이 탭이 수신 대상" : ""),
         "입력창: " + (el ? "찾음" : "못 찾음") + (el && readComposer(el).trim() ? " (작성 중인 내용 있음)" : ""),
-        "보내기 버튼: " + (send ? (send.disabled ? "찾음(비활성)" : "찾음") : "못 찾음 (입력 전에는 정상일 수 있음)"),
+        "보내기 버튼: " + (send ? ((send.disabled || (send.getAttribute && send.getAttribute("aria-disabled") === "true")) ? "찾음(비활성)" : "찾음") : "못 찾음 (입력 전에는 정상일 수 있음)"),
         "응답 생성 중: " + (generating() ? "예" : "아니오"),
         "마지막 확인: " + (lastPoll.at || "없음") + (lastPoll.error ? " · 오류: " + lastPoll.error : "") +
           (lastPoll.result && !lastPoll.error ? " · 새 댓글 " + lastPoll.result.added + "개, 무시 " + lastPoll.result.rejected + "개" : "")
@@ -1229,7 +1341,7 @@
         if (!send) {
           throw new Error("메시지는 입력됐지만 보내기 버튼을 찾지 못했습니다. 입력창의 내용을 지우지 말고 수동 전송 여부를 확인해 주세요.");
         }
-        if (send.disabled) {
+        if (send.disabled || (send.getAttribute && send.getAttribute("aria-disabled") === "true")) {
           throw new Error("보내기 버튼이 비활성화 상태입니다. 메시지 입력 내용을 확인해 주세요.");
         }
 

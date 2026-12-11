@@ -466,6 +466,66 @@ test("the Inbox setting accepts only a plain positive integer", () => {
 
 const instant = async () => {};
 
+function fakeSendButton({ visible = true, disabled = false, ariaDisabled = null, inPanel = false, form = null } = {}) {
+  return {
+    disabled,
+    getClientRects: () => (visible ? [{}] : []),
+    getAttribute: (name) => (name === "aria-disabled" ? ariaDisabled : null),
+    closest: (selector) => {
+      if (selector === "#cr-bridge-chatgpt-panel") return inPanel ? {} : null;
+      if (selector === "form") return form;
+      return null;
+    },
+  };
+}
+
+function fakeQueryNode(parent, matches = {}) {
+  return {
+    parentElement: parent,
+    querySelectorAll: (selector) => matches[selector] || [],
+  };
+}
+
+test("send button lookup searches the composer's form, including submit fallback", () => {
+  const form = fakeQueryNode(null);
+  const send = fakeSendButton({ form });
+  form.querySelectorAll = (selector) => selector === 'button[type="submit"]' ? [send] : [];
+  const composer = { parentElement: form, closest: (selector) => (selector === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), send);
+});
+
+test("send button lookup walks beyond eight ancestors when no form is present", () => {
+  const send = fakeSendButton();
+  const selector = 'button[aria-label*="Send"]';
+  const body = fakeQueryNode(null, { [selector]: [send] });
+  let node = body;
+  for (let i = 0; i < 12; i++) node = fakeQueryNode(node);
+  const composer = { parentElement: node, closest: () => null };
+  assert.equal(core.findSendButton(composer, { body }), send);
+});
+
+test("send button lookup ignores hidden and bridge-panel buttons, then finds a visible control", () => {
+  const selector = 'button[data-testid="send-button"]';
+  const form = fakeQueryNode(null, { [selector]: [] });
+  const hidden = fakeSendButton({ visible: false, form });
+  const panel = fakeSendButton({ inPanel: true, form });
+  const actual = fakeSendButton({ form });
+  form.querySelectorAll = (name) => (name === selector ? [hidden, panel, actual] : []);
+  const composer = { parentElement: form, closest: (name) => (name === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), actual);
+});
+
+test("send button lookup preserves a disabled result only when no enabled control exists", () => {
+  const selector = 'button[data-testid="send-button"]';
+  const disabled = fakeSendButton({ ariaDisabled: "true" });
+  const form = fakeQueryNode(null, { [selector]: [disabled] });
+  disabled.closest = (name) => (name === "form" ? form : null);
+  const composer = { parentElement: form, closest: (name) => (name === "form" ? form : null) };
+  assert.equal(core.findSendButton(composer, { body: form }), disabled);
+});
+
+
+
 test("delivery is confirmed only when the composer is empty AND the token is on the page", async () => {
   let ticks = 0;
   const read = { composer: () => (ticks++ < 2 ? "typed text" : ""), page: () => (ticks > 3 ? "... CRB-token ..." : "other") };
@@ -480,6 +540,38 @@ test("an empty composer without the token is unconfirmed (never sent)", async ()
 test("a composer that never empties is unconfirmed even if the token is visible", async () => {
   const out = await core.confirmDelivery({ composer: () => "still here CRB-x", page: () => "CRB-x" }, "CRB-x", { sleep: instant, timeoutMs: 3000 });
   assert.deepEqual(out, { sent: false, composerCleared: false });
+});
+
+test("a needs-attention delivery can be marked sent only by explicit resolution", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", note: "ambiguous" } },
+  });
+  assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), true);
+  assert.equal(outboxOf(store)["5:1"].status, "sent");
+  assert.equal(outboxOf(store)["5:1"].sentAt, NOW);
+  assert.ok(outboxOf(store)["5:1"].note.includes("직접 확인"));
+  assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), false);
+});
+
+test("a needs-attention delivery can be requeued only after an explicit resolution", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", note: "ambiguous" } },
+  });
+  assert.equal(core.retryNeedsAttention(store, "5:1"), true);
+  assert.equal(outboxOf(store)["5:1"], undefined);
+  assert.equal(stateOf(store)["5:1"], "queued");
+  assert.equal(core.retryNeedsAttention(store, "5:1"), false);
+});
+
+test("needs-attention resolution cannot overwrite sent, skipped or sending states", () => {
+  for (const status of ["sent", "skipped", "sending", "queued"]) {
+    const store = makeStore({ [core.keys.OUTBOX_KEY]: { "5:1": { status } } });
+    assert.equal(core.markNeedsAttentionSent(store, "5:1", NOW), false, status);
+    assert.equal(core.retryNeedsAttention(store, "5:1"), false, status);
+    assert.equal(outboxOf(store)["5:1"].status, status);
+  }
 });
 
 test("the auto-send switch defaults to OFF and the receiver is gated on it", () => {
@@ -975,6 +1067,22 @@ test("restore: removes only the skipped record and the item is queued again", ()
   assert.equal(core.restoreItem(store, "5:1"), false);       // nothing left to restore
 });
 
+test("a needs_attention inbox item can be skipped without sending and restored to the queue", () => {
+  const store = makeStore({
+    [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)],
+    [core.keys.OUTBOX_KEY]: { "5:1": { status: "needs_attention", owner: "tab", attemptedAt: NOW, note: "ambiguous" } },
+  });
+  const beforeInbox = snapshot(store, core.keys.INBOX_KEY);
+  assert.equal(core.skipItem(store, "5:1", NOW), true);
+  assert.equal(outboxOf(store)["5:1"].status, "skipped");
+  assert.equal(outboxOf(store)["5:1"].owner, "tab");
+  assert.deepEqual(stateOf(store), { "5:1": "skipped", "5:2": "queued" });
+  assert.equal(core.nextQueued(inboxOf(store), outboxOf(store), []).key, "5:2");
+  assert.equal(snapshot(store, core.keys.INBOX_KEY), beforeInbox);
+  assert.equal(core.restoreItem(store, "5:1"), true);
+  assert.deepEqual(stateOf(store), { "5:1": "queued", "5:2": "queued" });
+});
+
 test("a skipped item is never chosen for sending and cannot be claimed", () => {
   const store = makeStore({ [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(2)] });
   core.skipItem(store, "5:1", NOW);
@@ -992,18 +1100,22 @@ test("an item that is already claimed is not skipped (no overwrite of a claim)",
   assert.equal(outboxOf(store)["5:1"].status, "sending");
 });
 
-test("skip is refused unless the effective status is queued", () => {
+test("skip rejects sent, sending, skipped and legacy attention items, but permits inbox needs_attention", () => {
   const legacy = [legacyItem(1, "sent", { sentAt: NOW }), legacyItem(2, "needs_attention"), legacyItem(3, "sending"), { key: "broken", status: "queued" }];
   const store = makeStore({
     [core.keys.INBOX_KEY]: [inboxEntry(1), inboxEntry(4), inboxEntry(5), inboxEntry(6)],
     [core.keys.LEGACY_QUEUE_KEY]: legacy,
-    [core.keys.OUTBOX_KEY]: { "5:4": { status: "sent", sentAt: NOW }, "5:5": { status: "needs_attention" }, "5:6": { status: "skipped", skippedAt: NOW } },
+    [core.keys.OUTBOX_KEY]: { "5:4": { status: "sent", sentAt: NOW }, "5:5": { status: "needs_attention", owner: "tab", attemptedAt: NOW }, "5:6": { status: "skipped", skippedAt: NOW } },
   });
-  const before = snapshot(store, core.keys.OUTBOX_KEY);
-  for (const key of ["5:1", "5:2", "5:3", "5:4", "5:5", "5:6", "legacy-unverified:3:broken", "broken", "9:9"]) {
+  for (const key of ["5:1", "5:2", "5:3", "5:4", "5:6", "legacy-unverified:3:broken", "broken", "9:9"]) {
+    const before = snapshot(store, core.keys.OUTBOX_KEY);
     assert.equal(core.skipItem(store, key, NOW), false, key);
+    assert.equal(snapshot(store, core.keys.OUTBOX_KEY), before);
   }
-  assert.equal(snapshot(store, core.keys.OUTBOX_KEY), before);
+  assert.equal(core.skipItem(store, "5:5", NOW), true);
+  assert.equal(outboxOf(store)["5:5"].status, "skipped");
+  assert.equal(outboxOf(store)["5:5"].owner, "tab");               // retain delivery diagnostics
+  assert.equal(outboxOf(store)["5:5"].skippedAt, NOW);
   for (const rec of [{ status: "sent" }, { status: "sending" }, { status: "needs_attention" }]) {
     const st = makeStore({ [core.keys.OUTBOX_KEY]: { "5:1": rec } });
     assert.equal(core.restoreItem(st, "5:1"), false);          // restore only undoes a skip
