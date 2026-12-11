@@ -425,17 +425,28 @@
     return true;
   }
 
-  // Receiver side, only from an explicit click. Records "skipped" in the outbox for an item whose
-  // effective status is "queued" (inbox or not-yet-migrated legacy item). Inbox and legacy queue are
-  // never touched. Refuses when any outbox record exists, so it cannot overwrite a claim.
+  // Receiver side, only from an explicit click. A queued item may be skipped before delivery;
+  // a needs_attention item may be skipped only when its inbox record is present and the outbox
+  // still says needs_attention. Existing delivery metadata is retained; no timer invokes this.
   function skipItem(store, key, nowIso) {
     var inbox = asArray(store.get(INBOX_KEY, []));
     var outbox = asMap(store.get(OUTBOX_KEY, {}));
     var entry = effectiveQueue(inbox, outbox, asArray(store.get(LEGACY_QUEUE_KEY, [])))
       .filter(function (e) { return e.key === key; })[0];
-    if (!entry || entry.status !== "queued" || outbox[key]) return false;
-    if (entry.source !== "inbox" && entry.source !== "legacy") return false;
-    outbox[key] = { status: "skipped", skippedAt: nowIso, note: "사용자가 직접 건너뜀 (" + nowIso + ")" };
+    if (!entry) return false;
+    if (entry.status === "queued") {
+      if (outbox[key]) return false;
+      if (entry.source !== "inbox" && entry.source !== "legacy") return false;
+    } else if (entry.status === "needs_attention") {
+      if (entry.source !== "inbox" || !outbox[key] || outbox[key].status !== "needs_attention") return false;
+    } else {
+      return false;
+    }
+    outbox[key] = Object.assign({}, outbox[key] || {}, {
+      status: "skipped",
+      skippedAt: nowIso,
+      note: "사용자가 직접 건너뜀 (" + nowIso + ")"
+    });
     store.set(OUTBOX_KEY, outbox);
     var again = asMap(store.get(OUTBOX_KEY, {}));
     return !!again[key] && again[key].status === "skipped";
@@ -1019,16 +1030,20 @@
         }
         // Buttons exist only on explicit-click actions; rendering itself never changes anything.
         var canSkip = row.status === "queued" && row.valid && (row.source === "inbox" || row.source === "legacy");
+        var canSkipAttention = row.status === "needs_attention" && row.valid && row.source === "inbox";
         var canRestore = row.status === "skipped";
         var canResolveAttention = row.status === "needs_attention" && row.source === "inbox";
-        if (canSkip || canRestore) {
+        if (canSkip || canSkipAttention || canRestore) {
           var action = document.createElement("button");
           action.type = "button";
-          action.textContent = canSkip ? "건너뛰기" : "대기열로 복구";
+          action.textContent = canRestore ? "대기열로 복구" : "건너뛰기";
           action.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
           action.addEventListener("click", function () {
-            if (canSkip) {
-              if (!window.confirm("이 댓글을 ChatGPT로 전달하지 않고 건너뜁니다. (나중에 복구할 수 있습니다)")) return;
+            if (canSkip || canSkipAttention) {
+              var message = canSkipAttention
+                ? "이 댓글은 전송 여부를 확인할 수 없는 상태입니다. 건너뛰면 자동 전송하지 않으며, 나중에 대기열로 복구할 수 있습니다. 건너뛸까요?"
+                : "이 댓글을 ChatGPT로 전달하지 않고 건너뜁니다. (나중에 복구할 수 있습니다)";
+              if (!window.confirm(message)) return;
               skipItem(store, row.key, new Date().toISOString());
             } else {
               restoreItem(store, row.key);
