@@ -1,0 +1,18 @@
+from pathlib import Path
+import pytest
+from career_radar.bridge.nonce_ledger import *
+def item(n="n-1"): return NonceEntry(n,"15-1","a"*64,"exec-1")
+def test_unique_append_and_duplicate_block(tmp_path):
+ l=NonceLedger(tmp_path/"secure"/"nonces.jsonl"); l.consume(item()); l.consume(item("n-2"))
+ assert [x.nonce for x in l.entries()]==["n-1","n-2"]
+ with pytest.raises(NonceReuseError): l.consume(item())
+ assert (tmp_path/"secure"/"nonces.jsonl").stat().st_mode & 0o777 == 0o600
+def test_partial_or_malformed_ledger_fails_closed(tmp_path):
+ p=tmp_path/"secure"/"nonces.jsonl"; p.parent.mkdir(mode=0o700); p.write_bytes(b"{partial"); p.chmod(0o600)
+ with pytest.raises(NonceLedgerError,match="incomplete"): NonceLedger(p).entries()
+ p.write_text('{"bad":1}\n',encoding="utf8"); p.chmod(0o600)
+ with pytest.raises(NonceLedgerError,match="malformed"): NonceLedger(p).consume(item())
+def test_insecure_directory_or_empty_fields_are_rejected(tmp_path):
+ d=tmp_path/"open"; d.mkdir(mode=0o755); d.chmod(0o755)
+ with pytest.raises(NonceLedgerError,match="private"): NonceLedger(d/"n.jsonl").consume(item())
+ with pytest.raises(ValueError): NonceLedger(tmp_path/"secure"/"n").consume(NonceEntry("","15","a","exec"))
