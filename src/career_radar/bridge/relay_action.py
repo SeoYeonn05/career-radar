@@ -23,6 +23,7 @@ from pathlib import Path
 from career_radar.bridge.relay import (
     SourceComment,
     decide,
+    is_inbox_issue,
     is_relayed,
     render_inbox_comment,
 )
@@ -72,12 +73,9 @@ def check_inbox_issue(repo: str, inbox: int, runner: Runner) -> None:
         issue = json.loads(out)
     except ValueError as exc:
         raise RelayError("inbox issue response is not JSON") from exc
-    if not isinstance(issue, dict) or issue.get("number") != inbox:
-        raise ConfigError(f"issue #{inbox} was not found")
-    if issue.get("pull_request") is not None:
-        raise ConfigError(f"#{inbox} is a pull request, not an issue")
-    if issue.get("state") != "open":
-        raise ConfigError(f"inbox issue #{inbox} is not open")
+    problem = is_inbox_issue(issue, inbox)
+    if problem is not None:
+        raise ConfigError(problem)
 
 
 def list_inbox_comments(repo: str, inbox: int, since: str, runner: Runner) -> list[dict]:

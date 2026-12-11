@@ -54,7 +54,7 @@ const sourceOf = (n, over = {}) => {
 
 // A fake GitHub serving the Inbox comments endpoint (ascending by id, honouring page and since).
 function makeGithub() {
-  const gh = { comments: [], failPage: null, urls: [], headers: {}, status: null, nextId: 9000 };
+  const gh = { inboxIssue: { number: INBOX_NUMBER, state: "open", body: "x\n<!-- cr-relay-inbox:v1 -->" }, comments: [], failPage: null, urls: [], headers: {}, status: null, nextId: 9000 };
   gh.addRaw = (over = {}) => {
     const id = over.id || ++gh.nextId;
     const item = {
@@ -72,6 +72,7 @@ function makeGithub() {
     gh.urls.push(url);
     const u = new URL(url);
     if (gh.status) return { status: gh.status, headers: gh.headers, body: "{}" };
+    if (u.pathname === `/repos/${FULL}/issues/${INBOX_NUMBER}`) return { status: 200, headers: gh.headers, body: JSON.stringify(gh.inboxIssue) };
     assert.equal(u.pathname, `/repos/${FULL}/issues/${INBOX_NUMBER}/comments`, "only the Relay Inbox is ever read");
     const page = Number(u.searchParams.get("page"));
     if (gh.failPage === page) return { status: 500, headers: {}, body: "" };
@@ -168,7 +169,7 @@ test("the monitor reads only the Inbox issue, never other issues, PRs or the rep
   const gh = makeGithub();
   await gh.add(sourceOf(1));
   await monitorFor(gh, makeStore()).pollOnce();
-  assert.ok(gh.urls.length >= 1 && gh.urls.every((u) => u.startsWith(`https://api.github.com/repos/${FULL}/issues/${INBOX_NUMBER}/comments?`)));
+  assert.ok(gh.urls.length >= 1 && gh.urls.every((u) => u === `https://api.github.com/repos/${FULL}/issues/${INBOX_NUMBER}` || u.startsWith(`https://api.github.com/repos/${FULL}/issues/${INBOX_NUMBER}/comments?`)));
 });
 
 test("without an Inbox number the monitor is idle and makes no request and no write", async () => {
@@ -253,7 +254,11 @@ test("changing the Inbox number restarts the cursor", async () => {
   await monitorFor(gh, store).pollOnce();
   assert.equal(store.get(STATE_KEY).inbox, INBOX_NUMBER);
   const gh14 = makeGithub();
-  gh14.request = async (url) => { assert.ok(url.includes("/issues/14/comments")); return { status: 200, headers: {}, body: "[]" }; };
+  gh14.request = async (url) => {
+    if (url.endsWith("/issues/14")) return { status: 200, headers: {}, body: JSON.stringify({ number: 14, state: "open", body: "<!-- cr-relay-inbox:v1 -->" }) };
+    assert.ok(url.includes("/issues/14/comments"));
+    return { status: 200, headers: {}, body: "[]" };
+  };
   const result = await monitorFor(gh14, store, 14).pollOnce();
   assert.equal(result.initialized, true);
   assert.equal(store.get(STATE_KEY).inbox, 14);
@@ -320,6 +325,40 @@ test("the monitor never writes the outbox and the receiver never writes the inbo
   core.reapStale(store, BASE);
   store.set(OUTBOX_KEY, core.pruneOutbox(outboxOf(store), inboxOf(store), BASE));
   assert.ok(!writes.includes(INBOX_KEY) && JSON.stringify(store.data.get(INBOX_KEY)) === inboxBefore);
+});
+
+test("a number that is not the dedicated Relay Inbox is refused before anything is read or written", async () => {
+  const gh = makeGithub();
+  await gh.add(sourceOf(1));
+  for (const bad of [{ body: "ordinary issue" }, { body: null }, { body: "x <!-- cr-relay-inbox:v1 -->" }, { state: "closed" }, { pull_request: {} }, { number: 99 }]) {
+    gh.inboxIssue = { number: INBOX_NUMBER, state: "open", body: "<!-- cr-relay-inbox:v1 -->", ...bad };
+    const store = makeStore();
+    await assert.rejects(monitorFor(gh, store).pollOnce(), /Relay Inbox 설정 오류/);
+    assert.equal(store.data.size, 0, JSON.stringify(bad));
+    assert.ok(gh.urls.every((u) => !u.includes("/comments")), "comments are never read");
+  }
+});
+
+test("inboxIssueProblem accepts only the open issue carrying the identifier line", () => {
+  const ok = { number: 13, state: "open", body: "a\r\n<!-- cr-relay-inbox:v1 -->\r\n" };
+  assert.equal(core.inboxIssueProblem(ok, 13), null);
+  for (const bad of [null, {}, { ...ok, number: 14 }, { ...ok, state: "closed" }, { ...ok, pull_request: {} }, { ...ok, body: "" }]) assert.notEqual(core.inboxIssueProblem(bad, 13), null);
+});
+
+test("manual and timed polls both obey the monitor lease", async () => {
+  const gh = makeGithub();
+  await gh.add(sourceOf(1));
+  const store = makeStore();
+  const a = monitorFor(gh, store);
+  const b = monitorFor(gh, store);
+  assert.equal((await a.pollIfLeader("tab-a", 1000)).added, 1);
+  const before = gh.urls.length;
+  assert.deepEqual(await b.pollIfLeader("tab-b", 1000), { skipped: true });
+  assert.equal(gh.urls.length, before, "a tab without the lease makes no request");
+  assert.equal(inboxOf(store).length, 1);
+  assert.equal((await a.pollIfLeader("tab-a", 1000)).skipped, undefined, "the holder may poll again");
+  const src = fs.readFileSync(path.join(__dirname, "career_radar_bridge.user.js"), "utf8");
+  assert.ok(!/run\(manual\)[\s\S]{0,400}!manual &&/.test(src) && src.includes("monitor.pollIfLeader(tabId"), "the manual path is not exempt");
 });
 
 // ---------- kill switch support, conversation targets, delivery confirmation ----------

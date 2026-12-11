@@ -179,6 +179,20 @@
     return typeof path === "string" && /^(\/g\/[A-Za-z0-9_-]+)?\/c\/[A-Za-z0-9-]+\/?$/.test(path);
   }
 
+  var INBOX_ID_MARKER = "<!-- cr-relay-inbox:v1 -->";
+
+  // The issue number alone is not trusted: the issue body must carry the identifier line.
+  // Returns null when `issue` is the open Relay Inbox, otherwise the reason.
+  function inboxIssueProblem(issue, number) {
+    if (!issue || typeof issue !== "object" || issue.number !== number) return "이슈 #" + number + "을 찾지 못했습니다.";
+    if (issue.pull_request) return "#" + number + "은 PR입니다.";
+    if (issue.state !== "open") return "#" + number + "은 닫혀 있습니다.";
+    if (typeof issue.body !== "string" || normalizeBody(issue.body).split("\n").indexOf(INBOX_ID_MARKER) === -1) {
+      return "#" + number + "은 Relay Inbox가 아닙니다 (본문에 " + INBOX_ID_MARKER + " 줄이 없습니다).";
+    }
+    return null;
+  }
+
   function parseInboxSetting(value) {
     var text = String(value == null ? "" : value).trim();
     return /^[0-9]{1,9}$/.test(text) && Number(text) > 0 ? Number(text) : null;
@@ -542,10 +556,14 @@
     async function pollOnce() {
       var inboxNumber = deps.inboxNumber();
       if (!inboxNumber) return { idle: true, added: 0, rejected: 0, initialized: false };
-      migrateInbox({ get: deps.get, set: deps.set });
       var state = deps.get(STATE_KEY, null);
       var initial = !state || state.schema !== 3 || state.inbox !== inboxNumber;
-      if (initial) state = { schema: 3, inbox: inboxNumber, cursor: null, seen: {} };
+      if (initial) {
+        state = { schema: 3, inbox: inboxNumber, cursor: null, seen: {} };
+        var problem = inboxIssueProblem(await api("/repos/" + FULL + "/issues/" + inboxNumber), inboxNumber);
+        if (problem) throw new Error("Relay Inbox 설정 오류: " + problem);   // nothing is read or written
+      }
+      migrateInbox({ get: deps.get, set: deps.set });
       var since = state.cursor ? isoOf(Date.parse(state.cursor) - OVERLAP_MS) : isoOf(deps.now() - INITIAL_LOOKBACK_MS);
       var raw = await scanInbox(function (page) {
         return api("/repos/" + FULL + "/issues/" + inboxNumber + "/comments?per_page=" + PER_PAGE + "&page=" + page + "&since=" + encodeURIComponent(since));
@@ -580,6 +598,12 @@
       return { idle: false, initialized: initial, added: added, rejected: rejected };
     }
 
+    // Every poll, manual or timed, runs only in the tab that holds the lease.
+    async function pollIfLeader(tabId, ttlMs) {
+      if (!holdsLease(tabId, ttlMs)) return { skipped: true };
+      return pollOnce();
+    }
+
     // Best effort only: GM storage is not atomic, so only one tab should poll.
     function holdsLease(tabId, ttlMs) {
       var now = deps.now();
@@ -589,7 +613,7 @@
       return true;
     }
 
-    return { pollOnce: pollOnce, holdsLease: holdsLease, rate: rate };
+    return { pollOnce: pollOnce, pollIfLeader: pollIfLeader, holdsLease: holdsLease, rate: rate };
   }
 
   // ---------- delivery confirmation ----------
@@ -623,6 +647,7 @@
     scanInbox: scanInbox,
     isConversationPath: isConversationPath,
     parseInboxSetting: parseInboxSetting,
+    inboxIssueProblem: inboxIssueProblem,
     confirmDelivery: confirmDelivery,
     releaseClaim: releaseClaim,
     pruneInbox: pruneInbox,
@@ -745,11 +770,11 @@
       running = true;
       var delay = BASE_POLL_MS;
       try {
-        if (!manual && !monitor.holdsLease(tabId, BASE_POLL_MS * 3)) {
-          ui.monitorStatus("다른 탭이 Relay Inbox를 감시 중입니다 · " + new Date().toLocaleTimeString());
+        var result = await monitor.pollIfLeader(tabId, BASE_POLL_MS * 3);   // manual checks obey the lease too
+        if (result.skipped) {
+          ui.monitorStatus("다른 탭이 Relay Inbox를 감시 중입니다." + (manual ? " 그 탭에서 '지금 확인'을 눌러 주세요." : "") + " · " + new Date().toLocaleTimeString());
           return;
         }
-        var result = await monitor.pollOnce();
         failures = 0;
         delay = computeDelayMs({ baseMs: BASE_POLL_MS, nowMs: Date.now(), rate: monitor.rate });
         if (result.idle) {
@@ -974,10 +999,17 @@
       if (value === null) return;
       var number = parseInboxSetting(value);
       if (!number) { status.textContent = "Inbox 번호는 1 이상의 정수여야 합니다. 변경하지 않았습니다."; return; }
-      GM_setValue(INBOX_ISSUE_KEY, String(number));
-      status.textContent = "Relay Inbox를 #" + number + "로 설정했습니다.";
-      render();
-      monitorCtl.pollNow();
+      status.textContent = "#" + number + "이 Relay Inbox인지 확인하는 중입니다.";
+      gmRequest("https://api.github.com/repos/" + FULL + "/issues/" + number).then(function (res) {
+        var issue = null;
+        try { issue = JSON.parse(res.body || "null"); } catch (e) { issue = null; }
+        var problem = res.status === 200 ? inboxIssueProblem(issue, number) : "GitHub HTTP " + res.status;
+        if (problem) { status.textContent = "설정하지 않았습니다: " + problem; return; }
+        GM_setValue(INBOX_ISSUE_KEY, String(number));
+        status.textContent = "Relay Inbox를 #" + number + "로 설정했습니다.";
+        render();
+        monitorCtl.pollNow();
+      }, function (e) { status.textContent = "설정하지 않았습니다: " + e.message; });
     });
     button(p, "지금 확인", function () { monitorCtl.pollNow(); });
 

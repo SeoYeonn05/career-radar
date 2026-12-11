@@ -49,6 +49,9 @@ _FENCE_OPEN_RE = re.compile(r"(`{3,})text")
 _LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
+# The Inbox issue body must contain this exact line; the number alone is not trusted.
+INBOX_ID_MARKER = "<!-- cr-relay-inbox:v1 -->"
+
 REASON_OK = "ok"
 
 
@@ -154,6 +157,20 @@ def decide(event: object, repo: str, inbox_issue: int | None) -> Decision:
         SourceComment(repo, issue_number, comment_id, login, association, created_at, url, clean),
         REASON_OK,
     )
+
+
+def is_inbox_issue(issue: object, number: int) -> str | None:
+    """None if `issue` (an API record) is the dedicated, open Inbox issue; else the reason."""
+    if not isinstance(issue, dict) or issue.get("number") != number:
+        return f"issue #{number} was not found"
+    if issue.get("pull_request") is not None:
+        return f"#{number} is a pull request, not an issue"
+    if issue.get("state") != "open":
+        return f"inbox issue #{number} is not open"
+    body = issue.get("body")
+    if not isinstance(body, str) or INBOX_ID_MARKER not in normalize_body(body).split("\n"):
+        return f"issue #{number} is not the Relay Inbox (identifier line {INBOX_ID_MARKER} is missing from its body)"
+    return None
 
 
 # --- rendering -------------------------------------------------------------------------------

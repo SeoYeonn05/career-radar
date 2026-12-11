@@ -68,11 +68,16 @@ A trusted Claude review comment (`[CR-CLAUDE-REVIEW]` as the first line, on a pl
 - `src/career_radar/bridge/relay_action.py` reads the event JSON **from a file** (the comment text is never put into a shell command). It relays only if the comment is on a plain Issue (not a PR), its first line is exactly `[CR-CLAUDE-REVIEW]`, the author association is `OWNER`/`MEMBER`/`COLLABORATOR`, it is not on the Inbox issue itself, and it is not a `[CR-CHATGPT-REVIEW]` request. Anything malformed or ambiguous is skipped (fail closed).
 - Event ID = the original comment ID. A per-comment `concurrency` group serialises runs, and before posting the action looks for an existing copy of that comment **authored by `github-actions[bot]`**, so a re-run does not post twice.
 - The Inbox copy format is defined in `src/career_radar/bridge/relay.py` and checked against the script by `tests/fixtures/relay_golden.json`.
+- The Inbox is identified by that body line, not only by its number: a wrongly configured `RELAY_INBOX_ISSUE` fails with a configuration error before anything is read or posted. The script checks the same line when you press **Inbox 번호 설정** and when it starts monitoring.
 - The workflow reads the Inbox number from the repository variable `RELAY_INBOX_ISSUE`. If it is missing or invalid the run **fails with a clear error** (nothing is posted, nothing is dropped; fix the variable and re-run the failed run).
 
 ### Setup order
 
 1. **Inbox issue**: Issue **#13** (“chore(bridge): Relay Inbox”) already exists. Keep it open; do not discuss anything there.
+   **Add this exact line to the Issue #13 body** (the number alone is not trusted; both the workflow and the script refuse an issue whose body lacks it):
+   ```
+   <!-- cr-relay-inbox:v1 -->
+   ```
 2. **Repository variable** (a go-live step you do yourself): GitHub → repository **Settings → Secrets and variables → Actions → Variables → New repository variable**, name `RELAY_INBOX_ISSUE`, value `13`. CLI: `gh variable set RELAY_INBOX_ISSUE --body 13`.
 3. **Merge this PR.** `issue_comment` workflows run only from the default branch, so the workflow cannot run before the merge.
 4. **Install the script** `tools/tampermonkey/career_radar_bridge.user.js` in Tampermonkey (v0.3.0). It requests `GM_getValue/GM_setValue/GM_addValueChangeListener` (local settings and queue), `GM_xmlhttpRequest` + `@connect api.github.com` (read the Inbox issue, unauthenticated, ~30 requests/hour), and `GM_notification`. It runs only on `https://chatgpt.com/*`. If you still have an older version, disable it so two scripts do not run.
@@ -85,7 +90,7 @@ A trusted Claude review comment (`[CR-CLAUDE-REVIEW]` as the first line, on a pl
 
 ### Safety behaviour kept from earlier versions
 
-Queue de-duplication by `issue:commentId`, claim/duplicate-send prevention, hold while the composer has a draft or ChatGPT is generating, `needs_attention` when delivery is uncertain (never retried automatically), skip/restore, and one monitor lease. Comments are trusted only when GitHub reports `github-actions[bot]` as the author, the comment is in the configured Inbox, and its metadata and body hash verify; a copy pasted by a person is rejected.
+Queue de-duplication by `issue:commentId`, claim/duplicate-send prevention, hold while the composer has a draft or ChatGPT is generating, `needs_attention` when delivery is uncertain (never retried automatically), skip/restore, and one monitor lease (manual **지금 확인** also needs the lease; in another tab it tells you to use the monitoring tab). Comments are trusted only when GitHub reports `github-actions[bot]` as the author, the comment is in the configured Inbox, and its metadata and body hash verify; a copy pasted by a person is rejected.
 
 ### Tests
 

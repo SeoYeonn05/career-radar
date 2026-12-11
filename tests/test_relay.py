@@ -202,9 +202,12 @@ def test_is_relayed_only_trusts_bot_authored_copies():
 
 # --- I/O layer with an injected runner ----------------------------------------------------------
 
+INBOX_ISSUE = {"number": INBOX, "state": "open", "body": f"text\n{relay.INBOX_ID_MARKER}\nmore"}
+
+
 class FakeGh:
     def __init__(self, *, inbox_issue=None, comments=(), fail_on=None):
-        self.inbox_issue = inbox_issue if inbox_issue is not None else {"number": INBOX, "state": "open"}
+        self.inbox_issue = inbox_issue if inbox_issue is not None else INBOX_ISSUE
         self.comments = list(comments)
         self.fail_on = fail_on
         self.calls: list[tuple[list[str], str | None]] = []
@@ -274,13 +277,32 @@ def test_inbox_issue_itself_is_never_relayed():
 
 @pytest.mark.parametrize(
     "inbox_issue",
-    [{"number": INBOX, "state": "closed"}, {"number": INBOX, "state": "open", "pull_request": {}},
-     {"number": 99, "state": "open"}],
+    [
+        {**INBOX_ISSUE, "state": "closed"},
+        {**INBOX_ISSUE, "pull_request": {}},
+        {**INBOX_ISSUE, "number": 99},
+        {"number": INBOX, "state": "open", "body": "an ordinary issue"},          # right number, wrong issue
+        {"number": INBOX, "state": "open", "body": None},
+        {"number": INBOX, "state": "open"},
+        {**INBOX_ISSUE, "body": "x " + relay.INBOX_ID_MARKER},                    # not a whole line
+        {**INBOX_ISSUE, "body": "<!-- cr-relay-inbox:v2 -->"},
+    ],
 )
 def test_bad_inbox_target_is_a_config_error(inbox_issue):
     gh = FakeGh(inbox_issue=inbox_issue)
     code, _ = run_relay(make_event(), gh)
     assert code == relay_action.EXIT_CONFIG_ERROR and gh.posts() == []
+
+
+def test_identifier_line_is_found_with_crlf_and_bom():
+    assert relay.is_inbox_issue({**INBOX_ISSUE, "body": "\ufeffa\r\n" + relay.INBOX_ID_MARKER + "\r\n"}, INBOX) is None
+
+
+def test_a_wrongly_configured_number_never_receives_a_copy():
+    gh = FakeGh(inbox_issue={"number": INBOX, "state": "open", "body": "some other issue"})
+    code, message = run_relay(make_event(), gh)
+    assert code == relay_action.EXIT_CONFIG_ERROR and "not the Relay Inbox" in message
+    assert gh.posts() == [] and not any("comments" in " ".join(c[0]) for c in gh.calls)
 
 
 def test_api_failure_fails_the_run_so_it_can_be_retried():
