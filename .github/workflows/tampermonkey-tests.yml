@@ -1,0 +1,23 @@
+name: Tampermonkey Bridge Tests
+
+on:
+  pull_request:
+    paths:
+      - "tools/tampermonkey/**"
+      - "tests/fixtures/relay_golden.json"
+      - ".github/workflows/tampermonkey-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  node-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run Tampermonkey bridge tests
+        run: node --test tools/tampermonkey/career_radar_bridge.test.js
