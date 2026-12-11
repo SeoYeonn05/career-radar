@@ -456,13 +456,17 @@ def cleanup_stale_tmp(dir_fd: int, name: str) -> int:
 # --- locks ------------------------------------------------------------------------------------------
 
 
-def _refuse_unexpected_mode(dir_fd: int, name: str, cause: OSError) -> None:
-    """Raise bad_mode when ``name`` (not followed if it is a link) has a mode other than FILE_MODE."""
+def _refuse_unexpected_mode(dir_fd: int, name: str, cause: OSError, uid: int) -> None:
+    """Classify EACCES as bad_mode only for our own regular file with a non-private mode."""
     try:
-        mode = stat.S_IMODE(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
-        return  # cannot tell: the caller reports the original error
+        return  # cannot tell: preserve the original open error
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+        return  # a different file kind/owner is not evidence of a mode problem
+    mode = stat.S_IMODE(info.st_mode)
     if mode != FILE_MODE:
+        # This stat is diagnostic only. The failed open remains failed; no access decision relies on it.
         raise SafeFsError("bad_mode", f"file {name} has mode {mode:04o}, expected {FILE_MODE:04o}") from cause
 
 
@@ -479,7 +483,7 @@ def _open_lock_file(dir_fd: int, name: str, uid: int) -> int:
             if exc.errno == errno.ELOOP:
                 raise SafeFsError("symlink", f"{name} is a symbolic link") from exc
             if exc.errno == errno.EACCES:  # a read-only lock file cannot be opened O_RDWR: say why
-                _refuse_unexpected_mode(dir_fd, name, exc)
+                _refuse_unexpected_mode(dir_fd, name, exc, uid)
             raise _os_error(exc, f"cannot open lock {name}") from exc
     except OSError as exc:
         raise _os_error(exc, f"cannot create lock {name}") from exc

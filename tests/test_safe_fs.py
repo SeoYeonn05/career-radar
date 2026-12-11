@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -672,6 +673,98 @@ def test_a_lock_file_with_a_bad_mode_is_refused(base_fd: int, base: Path, mode: 
 def test_a_lock_file_of_another_owner_is_refused(base_fd: int, base: Path) -> None:
     make_file(base / "a.lock", b"")
     assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0, uid=UID + 1).__enter__()) == "wrong_owner"
+
+
+
+
+def _force_existing_lock_open_eacces(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open = os.open
+
+    def denied(name, flags, *args, **kwargs):
+        if name == "a.lock" and not (flags & getattr(os, "O_EXCL", 0)):
+            raise PermissionError(errno.EACCES, "permission denied", name)
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", denied)
+
+
+def test_lock_eacces_is_bad_mode_only_for_our_regular_file_with_wrong_mode(
+    base_fd: int, base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_file(base / "a.lock", b"", 0o400)
+    _force_existing_lock_open_eacces(monkeypatch)
+    assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0).__enter__()) == "bad_mode"
+
+
+def test_lock_eacces_for_our_regular_file_with_expected_mode_stays_os_error(
+    base_fd: int, base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_file(base / "a.lock", b"", 0o600)
+    _force_existing_lock_open_eacces(monkeypatch)
+    assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0).__enter__()) == "os_error"
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [
+        SimpleNamespace(st_mode=stat.S_IFREG | 0o400, st_uid=UID + 1),
+        SimpleNamespace(st_mode=stat.S_IFIFO | 0o400, st_uid=UID),
+    ],
+    ids=["other-owner", "non-regular"],
+)
+def test_lock_eacces_for_other_owner_or_non_regular_file_stays_os_error(
+    base_fd: int, base: Path, monkeypatch: pytest.MonkeyPatch, reported
+) -> None:
+    make_file(base / "a.lock", b"", 0o400)
+    real_stat = os.stat
+
+    def diagnostic_stat(name, *args, **kwargs):
+        if name == "a.lock":
+            return reported
+        return real_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", diagnostic_stat)
+    _force_existing_lock_open_eacces(monkeypatch)
+    assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0).__enter__()) == "os_error"
+
+
+def test_lock_eacces_when_diagnostic_stat_fails_stays_os_error(
+    base_fd: int, base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_file(base / "a.lock", b"", 0o400)
+    real_stat = os.stat
+
+    def failing_stat(name, *args, **kwargs):
+        if name == "a.lock":
+            raise PermissionError(errno.EACCES, "stat denied", name)
+        return real_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing_stat)
+    _force_existing_lock_open_eacces(monkeypatch)
+    assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0).__enter__()) == "os_error"
+
+
+def test_lock_creation_eacces_stays_os_error_and_does_not_run_mode_diagnostics(
+    base_fd: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open, real_stat = os.open, os.stat
+    stat_calls = 0
+
+    def denied_create(name, flags, *args, **kwargs):
+        if name == "a.lock":
+            raise PermissionError(errno.EACCES, "directory denied", name)
+        return real_open(name, flags, *args, **kwargs)
+
+    def spy_stat(name, *args, **kwargs):
+        nonlocal stat_calls
+        if name == "a.lock":
+            stat_calls += 1
+        return real_stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", denied_create)
+    monkeypatch.setattr(os, "stat", spy_stat)
+    assert reason_of(lambda: safe_fs.file_lock(base_fd, "a.lock", timeout=0).__enter__()) == "os_error"
+    assert stat_calls == 0
 
 
 def test_lock_descriptors_are_close_on_exec(base_fd: int, monkeypatch: pytest.MonkeyPatch) -> None:
