@@ -1,0 +1,44 @@
+# Relay Inbox: copy a trusted [CR-CLAUDE-REVIEW] Issue comment into one dedicated Inbox issue,
+# which the Tampermonkey script watches. Set the repository variable RELAY_INBOX_ISSUE to the
+# Inbox issue number (Settings > Secrets and variables > Actions > Variables). Never hardcode it.
+#
+# The comment text is never placed in a shell command: Python reads the event JSON file and
+# sends the copy to GitHub on stdin. Comments posted with GITHUB_TOKEN do not trigger workflows.
+name: Relay Claude comments
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+# One group per original comment: a re-run of the same event waits instead of racing,
+# and different comments never cancel each other (cancel-in-progress stays false).
+concurrency:
+  group: relay-${{ github.event.comment.id }}
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    # Coarse prefilter only; relay_action.py does the precise, fail-closed validation.
+    if: >-
+      github.repository == 'SeoYeonn05/career-radar' &&
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '[CR-CLAUDE-REVIEW]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Relay to the Inbox issue
+        run: python3 -m career_radar.bridge.relay_action
+        env:
+          PYTHONPATH: src
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELAY_INBOX_ISSUE: ${{ vars.RELAY_INBOX_ISSUE }}
