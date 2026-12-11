@@ -887,9 +887,9 @@ def test_t14_the_checks_run_in_the_fixed_order() -> None:
     assert execute(record, **everything_wrong) is D.DIGEST_MISMATCH  # digests before scope
     assert execute(record, now=later(4 + 3600), **everything_wrong) is D.APPROVAL_STALE  # age before digests
     no_approval = dataclasses.replace(record, approval=None)
-    assert execute(no_approval) is D.APPROVAL_STALE
+    assert execute(no_approval) is D.RECORD_UNVERIFIED  # approval field no longer matches the verified event history
     closed = dataclasses.replace(record, events=reentered().events)  # status approved, events say closed
-    assert execute(closed, now=later(4 + 3600), **everything_wrong) is D.NO_OPEN_EPOCH  # epoch before age
+    assert execute(closed, now=later(4 + 3600), **everything_wrong) is D.RECORD_UNVERIFIED  # integrity before epoch
     assert execute(implementing(), now=later(4 + 3600), **everything_wrong) is D.STATE_NOT_EXECUTABLE  # state first
     assert execute(approved(), "push", now=later(4 + 3600), **everything_wrong) is D.SEPARATE_APPROVAL_REQUIRED
 
@@ -1058,7 +1058,7 @@ def test_an_unverified_record_never_yields_an_open_epoch_or_an_eligible_action(b
     assert tr.approval_epoch(forged) is E.CLOSED
     assert execute(forged) is not None  # never eligible, whatever the reason
     if forged.status is TaskStatus.APPROVED:
-        assert execute(forged) is D.NO_OPEN_EPOCH
+        assert execute(forged) is D.RECORD_UNVERIFIED  # integrity is checked before the derived epoch
 
 
 
@@ -1104,12 +1104,12 @@ def test_an_unreadable_status_inside_the_events_is_never_open() -> None:
     events = tuple(dataclasses.replace(e, to_status="bogus") if e.to_status == "approved" else e for e in record.events)
     assert events != record.events
     forged = dataclasses.replace(record, events=events)
-    assert tr.approval_epoch(forged) is E.CLOSED and execute(forged) is D.NO_OPEN_EPOCH
+    assert tr.approval_epoch(forged) is E.CLOSED and execute(forged) is D.RECORD_UNVERIFIED
 
 
 def test_an_event_history_that_ends_elsewhere_than_the_stored_status_is_never_open() -> None:
     truncated = dataclasses.replace(approved(), events=approved().events[:1])
-    assert tr.approval_epoch(truncated) is E.CLOSED and execute(truncated) is D.NO_OPEN_EPOCH
+    assert tr.approval_epoch(truncated) is E.CLOSED and execute(truncated) is D.RECORD_UNVERIFIED
     other = dataclasses.replace(approved(), status=TaskStatus.IMPLEMENTING)
     assert tr.approval_epoch(other) is E.CLOSED  # events say approved, the document says implementing
 
