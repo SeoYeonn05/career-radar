@@ -1065,7 +1065,7 @@
             if (retryNeedsAttention(store, row.key)) {
               render();
               renderPreview(true);
-              drain();
+              status.textContent = "재전송 대기열로 복구했습니다. 자동 전송이 켜져 있으면 다음 확인 때 다시 시도합니다.";
             }
           });
           box.appendChild(retryAction);
