@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.3.1
+// @version      0.3.2
 // @description  Watches only the Career Radar Relay Inbox issue and forwards its Claude review copies to one selected ChatGPT conversation. Auto-send is OFF until you enable it.
 // @match        https://chatgpt.com/*
 // @grant        GM_getValue
@@ -451,6 +451,29 @@
     return true;
   }
 
+  // Resolve an ambiguous delivery only after an explicit user choice in the queue preview.
+  // These operations are intentionally never called by timers or storage listeners.
+  function markNeedsAttentionSent(store, key, sentAt) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    var record = outbox[key];
+    if (!record || record.status !== "needs_attention") return false;
+    outbox[key] = Object.assign({}, record, {
+      status: "sent",
+      sentAt: sentAt,
+      note: "사용자가 ChatGPT 대화에서 전송 완료를 직접 확인함."
+    });
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
+  function retryNeedsAttention(store, key) {
+    var outbox = asMap(store.get(OUTBOX_KEY, {}));
+    if (!outbox[key] || outbox[key].status !== "needs_attention") return false;
+    delete outbox[key];
+    store.set(OUTBOX_KEY, outbox);
+    return true;
+  }
+
   // A "sending" record that never finished (tab closed mid-send) is never retried automatically:
   // the message may or may not have gone out, so a person has to look.
   function reapStale(store, nowMs) {
@@ -719,6 +742,8 @@
     nextQueued: nextQueued,
     skipItem: skipItem,
     restoreItem: restoreItem,
+    markNeedsAttentionSent: markNeedsAttentionSent,
+    retryNeedsAttention: retryNeedsAttention,
     claim: claim,
     finishDelivery: finishDelivery,
     reapStale: reapStale,
@@ -995,6 +1020,7 @@
         // Buttons exist only on explicit-click actions; rendering itself never changes anything.
         var canSkip = row.status === "queued" && row.valid && (row.source === "inbox" || row.source === "legacy");
         var canRestore = row.status === "skipped";
+        var canResolveAttention = row.status === "needs_attention" && row.source === "inbox";
         if (canSkip || canRestore) {
           var action = document.createElement("button");
           action.type = "button";
@@ -1011,6 +1037,38 @@
             renderPreview(true);
           });
           box.appendChild(action);
+        }
+        if (canResolveAttention) {
+          var sentAction = document.createElement("button");
+          sentAction.type = "button";
+          sentAction.textContent = "전송 완료로 표시";
+          sentAction.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+          sentAction.addEventListener("click", function () {
+            if (!window.confirm("현재 ChatGPT 대화에서 이 메시지가 실제로 전송된 것을 확인했나요? 확인한 경우에만 완료로 표시합니다.")) return;
+            markNeedsAttentionSent(store, row.key, new Date().toISOString());
+            render();
+            renderPreview(true);
+          });
+          box.appendChild(sentAction);
+
+          var retryAction = document.createElement("button");
+          retryAction.type = "button";
+          retryAction.textContent = "재전송 허용";
+          retryAction.style.cssText = "margin-left:8px;padding:2px 8px;border:0;border-radius:6px;cursor:pointer";
+          retryAction.addEventListener("click", function () {
+            if (!window.confirm("이 메시지가 아직 전송되지 않았고, 입력창의 남은 내용을 직접 비웠는지 확인했나요? 확인하면 대기열로 돌려 자동 전송을 다시 시도합니다.")) return;
+            var activeComposer = composer();
+            if (activeComposer && readComposer(activeComposer).trim()) {
+              status.textContent = "입력창에 내용이 남아 있습니다. 중복 전송 방지를 위해 먼저 직접 비운 뒤 다시 시도해 주세요.";
+              return;
+            }
+            if (retryNeedsAttention(store, row.key)) {
+              render();
+              renderPreview(true);
+              drain();
+            }
+          });
+          box.appendChild(retryAction);
         }
         previewBox.appendChild(box);
       });
