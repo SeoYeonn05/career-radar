@@ -14,7 +14,9 @@ Event hash chain
   REPLAYING the events (``verify_record``), which also re-checks every transition with
   tasks.check_transition.
 - This detects accidental damage, truncation and careless edits. It does NOT stop someone who can
-  write the file from recomputing the whole chain, and it is not a signature.
+  write the file from recomputing the whole chain, and it is not a signature. PR-B checks internal
+  consistency, not who actually authorized an approval; authenticity depends on the file-permission
+  and authentication boundary tracked separately in Issue #15.
 
 Approval and time rules (checked when a change is made AND again when a document is loaded)
 - ``approved`` is entered only by ``approve()``: an ``approval_recorded`` event immediately followed
@@ -807,6 +809,7 @@ class ExecutionDenial(StrEnum):
     APPROVAL_STALE = "approval_stale"  # no approval, expired, or age unknowable
     DIGEST_MISMATCH = "digest_mismatch"  # design or configuration is not what was approved
     SCOPE_CHANGED = "scope_changed"  # allow/protected differ from the approved snapshot, or unreadable
+    RECORD_UNVERIFIED = "record_unverified"  # event history and stored document do not agree
 
 
 _ACTIONS: frozenset[str] = frozenset({"implement", "run_tests", "commit", "push", "open_pr"})
@@ -833,9 +836,11 @@ def execution_approval_problem(
 ) -> ExecutionDenial | None:
     """None only when ``action`` ("implement") may START now; otherwise the first failing check.
 
-    Fixed order: action valid, action supported, state, epoch, approval integrity/age, design digest,
-    config digest, allow snapshot, protected snapshot. ``config_digest``/``allow``/``protected`` must
-    come from the CURRENT config; pass None for allow/protected when it cannot be read (denied).
+    Fixed order: action valid, action supported, record integrity, state, epoch, approval integrity/age,
+    design digest, config digest, allow snapshot, protected snapshot. Record integrity is checked by
+    verify_record(); only TaskRecordError is converted to RECORD_UNVERIFIED. ``config_digest``/
+    ``allow``/``protected`` must come from the CURRENT config; pass None for allow/protected when
+    it cannot be read (denied).
     Only ``implement`` can be eligible: every other known action returns SEPARATE_APPROVAL_REQUIRED,
     which means "this function does not permit it", not "ask the user again". It runs nothing.
     """
@@ -843,6 +848,10 @@ def execution_approval_problem(
         raise TaskRecordError("bad_action", "unknown action")
     if action != "implement":
         return ExecutionDenial.SEPARATE_APPROVAL_REQUIRED
+    try:
+        verify_record(record)
+    except TaskRecordError:
+        return ExecutionDenial.RECORD_UNVERIFIED
     if record.status is not TaskStatus.APPROVED:
         return ExecutionDenial.STATE_NOT_EXECUTABLE
     if approval_epoch(record) is not ApprovalEpoch.OPEN:
@@ -871,8 +880,11 @@ def execution_approval_problem(
 
 
 def verify_record(record: TaskRecord) -> None:
-    """Check the hash chain, then replay the events and compare the result with the stored
-    status, usage and approval. Raises TaskRecordError; never repairs anything."""
+    """Check the hash chain, then replay events against stored status, usage and approval.
+
+    Raises TaskRecordError for every invalid or inconsistent record; never repairs anything.
+    The parser/validator boundary intentionally normalizes malformed values to TaskRecordError.
+    """
     events = record.events
     if not events:
         raise TaskRecordError("bad_chain", "a task has at least its created event")

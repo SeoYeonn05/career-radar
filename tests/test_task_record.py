@@ -1061,6 +1061,43 @@ def test_an_unverified_record_never_yields_an_open_epoch_or_an_eligible_action(b
         assert execute(forged) is D.NO_OPEN_EPOCH
 
 
+
+
+def test_execution_rejects_a_snapshot_only_forgery_even_when_current_scope_matches() -> None:
+    record = approved()
+    assert execute(record) is None
+    assert record.approval is not None
+    forged_approval = dataclasses.replace(
+        record.approval, allow=("tests/**",), protected=("config/**",)
+    )
+    forged = dataclasses.replace(record, approval=forged_approval)
+
+    # The stored approval event still commits to the original snapshot. Matching the forged
+    # snapshot against today's config must not turn the modified document into an eligible task.
+    assert reason_of(lambda: tr.verify_record(forged)) == "inconsistent"
+    assert execute(forged, allow=["tests/**"], protected=["config/**"]) is D.RECORD_UNVERIFIED
+
+
+def test_execution_preserves_action_priority_before_record_integrity() -> None:
+    record = approved()
+    assert record.approval is not None
+    forged = dataclasses.replace(
+        record, approval=dataclasses.replace(record.approval, allow=("tests/**",))
+    )
+    assert execute(forged, action="run_tests", allow=["tests/**"]) is D.SEPARATE_APPROVAL_REQUIRED
+    assert execute(forged, allow=["tests/**"]) is D.RECORD_UNVERIFIED
+    assert reason_of(lambda: execute(forged, action="unknown")) == "bad_action"
+
+
+def test_execution_does_not_hide_unexpected_non_record_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(_record: tr.TaskRecord) -> None:
+        raise ValueError("unexpected validator defect")
+
+    monkeypatch.setattr(tr, "verify_record", unexpected)
+    with pytest.raises(ValueError, match="unexpected validator defect"):
+        execute(approved())
+
+
 def test_an_unreadable_status_inside_the_events_is_never_open() -> None:
     # record_from_dict refuses an unknown status, so only a hand-built record can carry one
     record = approved()
