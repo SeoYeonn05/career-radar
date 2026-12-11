@@ -44,11 +44,11 @@ Protocol (shared with the Tampermonkey script; see `tests/fixtures/protocol_case
 
 # Helpers
 .venv/bin/python -m career_radar.bridge.watcher --issue 5          # read-only view of one issue
-.venv/bin/python -m career_radar.bridge.watcher --resume-issue 5   # allow 3 more automatic runs on issue 5
+.venv/bin/python -m career_radar.bridge.watcher --resume-issue 5   # reset attempts for pending requests on issue 5
 ```
 
 - Options: `--interval SECONDS` (default 30, minimum 5), `--once`, `--repo`, `--state-file`.
-- **Limits** (automatic runs only): at most 3 Claude attempts per issue, 20 per KST day for the whole repository, and 1 per poll. The attempt is counted and saved *before* Claude starts, so a crash still uses it. Requests held back by a limit stay `pending`; only `--resume-issue N` (local CLI) lifts an issue limit. The daily limit resets on the next KST date.
+- **Limits** (automatic runs only): at most 3 attempts per individual request, 20 per KST day for the whole repository, and 1 per poll. The attempt is counted and saved *before* Claude starts, so a crash still uses it. A limit holds only that request in `pending`; other requests on the same issue continue. Use `--resume-issue N` (local CLI) to reset attempts for pending requests on that issue. The daily limit resets on the next KST date.
 - **State** (`~/.career-radar/bridge-state.json`, outside the repo, schema v2): a scan cursor plus a request queue (`pending`, `handled`, `failed`, `skipped`, `needs_attention`). The cursor and newly found requests are saved in one atomic write, and only after every page was read. Old per-issue (v1) entries are kept untouched; a copy is saved once as `bridge-state.json.v1.bak`, and their handled/failed ids are merged into the new queue by `--init-baseline`.
 - Before answering, the issue thread is read again; a request that already has a reply is marked `handled` instead of being answered twice. Claude only sees comments of that issue.
 - Dry-run (the default, also `--dry-run`) and `--issue` never change the state file. `--issue` cannot be combined with `--execute`.
