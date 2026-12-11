@@ -506,11 +506,11 @@ test("send button lookup walks beyond eight ancestors when no form is present", 
 
 test("send button lookup ignores hidden and bridge-panel buttons, then finds a visible control", () => {
   const selector = 'button[data-testid="send-button"]';
-  const hidden = fakeSendButton({ visible: false });
-  const panel = fakeSendButton({ inPanel: true });
-  const actual = fakeSendButton();
-  const form = fakeQueryNode(null, { [selector]: [hidden, panel, actual] });
-  actual.closest = (name) => (name === "form" ? form : null);
+  const form = fakeQueryNode(null, { [selector]: [] });
+  const hidden = fakeSendButton({ visible: false, form });
+  const panel = fakeSendButton({ inPanel: true, form });
+  const actual = fakeSendButton({ form });
+  form.querySelectorAll = (name) => (name === selector ? [hidden, panel, actual] : []);
   const composer = { parentElement: form, closest: (name) => (name === "form" ? form : null) };
   assert.equal(core.findSendButton(composer, { body: form }), actual);
 });
