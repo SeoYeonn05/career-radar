@@ -40,6 +40,9 @@ def make_event(body: str = f"{MARKER}\n\nhi", **over) -> dict:
             target.pop(leaf, None)
         else:
             target[leaf] = value
+    if "comment__html_url" not in over:
+        route = "pull" if event["issue"].get("pull_request") is not None else "issues"
+        event["comment"]["html_url"] = f"https://github.com/{REPO}/{route}/{number}#issuecomment-{comment_id}"
     return event
 
 
