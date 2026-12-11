@@ -9,6 +9,8 @@ from career_radar.bridge.logic import SYSTEM_PROMPT, Comment, parse_thread_comme
 
 GH_TIMEOUT_SECONDS = 30
 CLAUDE_TIMEOUT_SECONDS = 300
+GH_DIFF_TIMEOUT_SECONDS = 90
+MAX_PR_DIFF_CHARS = 300_000
 CLAUDE_MAX_BUDGET_USD = "1"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -95,6 +97,124 @@ def fetch_issue_kind(repo: str, issue: int) -> str:
     if out not in ("true", "false"):
         raise AdapterError(f"unexpected issue metadata: {out[:50]!r}")
     return "pr" if out == "true" else "issue"
+
+
+def fetch_pr_review_context(repo: str, pr_number: int) -> str:
+    """Fetch exact PR metadata, complete unified diff, and Actions runs for its HEAD.
+
+    GitHub content is returned as review context, not executed or treated as instructions.
+    A missing or oversized diff fails closed so Claude is never asked to review an unknown snapshot.
+    """
+    _check_target(repo, pr_number)
+    metadata_out = _run(
+        ["gh", "api", f"repos/{repo}/pulls/{pr_number}"],
+        input_text=None,
+        timeout=GH_TIMEOUT_SECONDS,
+    )
+    try:
+        metadata = json.loads(metadata_out)
+        head = metadata["head"]
+        base = metadata["base"]
+        head_sha = head["sha"]
+        base_sha = base["sha"]
+        head_ref = head["ref"]
+        base_ref = base["ref"]
+        title = metadata["title"]
+        changed_files = metadata["changed_files"]
+        additions = metadata["additions"]
+        deletions = metadata["deletions"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise AdapterError(f"GitHub returned incomplete PR metadata for #{pr_number}") from exc
+    if metadata.get("number") != pr_number or not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+        raise AdapterError(f"GitHub returned an unexpected PR identity or HEAD for #{pr_number}")
+
+    diff = _run(
+        [
+            "gh", "api", "-H", "Accept: application/vnd.github.diff",
+            f"repos/{repo}/pulls/{pr_number}",
+        ],
+        input_text=None,
+        timeout=GH_DIFF_TIMEOUT_SECONDS,
+    )
+    if changed_files and not diff.strip():
+        raise AdapterError(f"GitHub returned an empty diff for PR #{pr_number}")
+    if len(diff) > MAX_PR_DIFF_CHARS:
+        raise AdapterError(
+            f"PR #{pr_number} diff is too large ({len(diff)} chars; limit {MAX_PR_DIFF_CHARS}); "
+            "refusing a partial review"
+        )
+
+    try:
+        runs_out = _run(
+            [
+                "gh", "api",
+                f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100",
+            ],
+            input_text=None,
+            timeout=GH_TIMEOUT_SECONDS,
+        )
+        runs_payload = json.loads(runs_out)
+        all_runs = runs_payload.get("workflow_runs", [])
+        if not isinstance(all_runs, list):
+            raise ValueError("workflow_runs is not a list")
+        runs = [
+            {
+                "name": item.get("name"),
+                "event": item.get("event"),
+                "status": item.get("status"),
+                "conclusion": item.get("conclusion"),
+                "url": item.get("html_url"),
+                "run_started_at": item.get("run_started_at"),
+                "updated_at": item.get("updated_at"),
+            }
+            for item in all_runs
+            if isinstance(item, dict) and item.get("head_sha") == head_sha
+        ]
+        actions = {"lookup": "ok", "head_sha": head_sha, "runs": runs[:20]}
+    except (AdapterError, json.JSONDecodeError, ValueError, AttributeError) as exc:
+        actions = {"lookup": "unavailable", "head_sha": head_sha, "reason": str(exc)}
+
+    # Confirm after every read so metadata, diff, and Actions all describe one stable HEAD.
+    confirm_out = _run(
+        [
+            "gh", "api", f"repos/{repo}/pulls/{pr_number}",
+            "--jq", "{head: .head.sha, base: .base.sha}",
+        ],
+        input_text=None,
+        timeout=GH_TIMEOUT_SECONDS,
+    )
+    try:
+        confirmed = json.loads(confirm_out)
+    except json.JSONDecodeError as exc:
+        raise AdapterError(f"GitHub returned invalid PR revision metadata for #{pr_number}") from exc
+    if confirmed != {"head": head_sha, "base": base_sha}:
+        raise AdapterError(
+            f"PR #{pr_number} base or HEAD changed while review context was being fetched; "
+            "retry on the next poll"
+        )
+
+    summary = {
+        "number": pr_number,
+        "title": title,
+        "state": metadata.get("state"),
+        "draft": metadata.get("draft"),
+        "base": base_ref,
+        "base_sha": base_sha,
+        "head": head_ref,
+        "head_sha": head_sha,
+        "changed_files": changed_files,
+        "additions": additions,
+        "deletions": deletions,
+        "html_url": metadata.get("html_url"),
+    }
+    return (
+        "PR_METADATA (GitHub API; exact current snapshot):\n"
+        + json.dumps(summary, ensure_ascii=False, sort_keys=True)
+        + "\n\nGITHUB_ACTIONS (runs filtered to the exact PR HEAD SHA):\n"
+        + json.dumps(actions, ensure_ascii=False, sort_keys=True)
+        + "\n\nUNIFIED_DIFF (complete; GitHub diff media type):\n"
+        + diff
+    )
 
 
 def post_comment(repo: str, issue: int, body: str) -> str:
