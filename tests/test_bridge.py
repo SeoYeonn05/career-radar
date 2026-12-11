@@ -714,7 +714,7 @@ def test_fetch_pr_review_context_supplies_exact_head_diff_and_ci(monkeypatch: py
         if "Accept: application/vnd.github.diff" in argv:
             out = diff
         elif ".head.sha" in argv:
-            out = head_sha + "\\n"
+            out = head_sha + "\n"
         elif f"repos/{REPO}/pulls/21" in argv:
             out = json.dumps(metadata)
         elif f"repos/{REPO}/actions/runs?head_sha={head_sha}&per_page=100" in argv:
