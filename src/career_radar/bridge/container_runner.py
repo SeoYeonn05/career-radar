@@ -8,6 +8,8 @@ class ContainerRunnerError(RuntimeError): pass
 
 @dataclass(frozen=True)
 class TestSnapshot:
+    __test__ = False  # pytest must not mistake this data record for a test class.
+
     root:Path
     files:tuple[str,...]
     manifest_digest:str
