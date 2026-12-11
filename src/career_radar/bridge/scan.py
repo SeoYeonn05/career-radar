@@ -34,9 +34,9 @@ class Cursor:
 
 @dataclass(frozen=True)
 class ScanResult:
-    comments: list[Comment]  # accepted plain-Issue comments, deduplicated by id
-    newest: Cursor | None  # newest comment seen at all (including PR comments)
-    rejected: int  # records not accepted as Issue comments (PR or unexpected URL)
+    comments: list[Comment]  # accepted Issue and PR conversation comments, deduplicated by id
+    newest: Cursor | None  # newest comment seen at all
+    rejected: int  # records with unexpected or mismatched URLs
 
 
 def _parse_time(value: str) -> datetime:

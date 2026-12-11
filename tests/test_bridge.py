@@ -81,10 +81,17 @@ def test_issue_urls_accepted_and_numbers_extracted() -> None:
     assert [(c.id, c.issue_number) for c in comments] == [(5, 3), (6, 9)] and rejected == 0
 
 
+def test_pull_request_urls_accepted_and_numbers_extracted() -> None:
+    comments, rejected = logic.parse_repo_comments(REPO, [raw_item(5, 3, M, kind="pull")])
+    assert [(c.id, c.issue_number, c.url) for c in comments] == [
+        (5, 3, f"https://github.com/{REPO}/pull/3#issuecomment-5")
+    ]
+    assert rejected == 0
+
+
 @pytest.mark.parametrize(
     "url",
     [
-        f"https://github.com/{REPO}/pull/3#issuecomment-5",       # PR conversation comment
         f"https://github.com/{REPO}/issues/3#issuecomment-99",    # id does not match record
         f"https://github.com/{REPO}/issues/3",                    # no fragment
         f"https://github.com/{REPO}/issues/3#issuecomment-5x",
@@ -354,24 +361,28 @@ def test_claude_failure_and_credential_leak_are_failed_and_never_retried() -> No
         assert len(h.asked) == 1
 
 
-def test_pull_request_and_edited_requests_are_skipped() -> None:
+def test_pull_request_requests_are_processed_and_edited_requests_are_skipped() -> None:
     gh = FakeGitHub()
     gh.kinds[2] = "pr"
-    gh.add(20, 2, f"{M}\nreview")
+    gh.add(20, 2, f"{M}\nreview", pull=True)
     gh.add(21, 3, f"{M}\nreview")
     h = Harness(gh)
     state = poll(base_state(5), h.svc, execute=False)  # both recorded as pending
     gh.raw[1]["body"] = "edited, marker removed"
     process_one(state, h.svc)
-    assert state.requests[20].status == SKIPPED and state.requests[21].status == SKIPPED
-    assert h.asked == []
+    assert state.requests[20].status == HANDLED
+    assert state.requests[21].status == PENDING
+    assert h.asked and gh.posted[0][0] == 2
+    process_one(state, h.svc)
+    assert state.requests[21].status == SKIPPED
 
 
-def test_pull_request_url_comments_never_become_requests() -> None:
+def test_pull_request_url_comments_become_pending_requests() -> None:
     gh = FakeGitHub()
     gh.add(20, 4, f"{M}\nreview", pull=True)
     state = poll(base_state(5), Harness(gh).svc, execute=False)
-    assert state.requests == {}
+    assert state.requests[20].issue == 4
+    assert state.requests[20].status == PENDING
 
 
 # --- execution limits ---------------------------------------------------------------------

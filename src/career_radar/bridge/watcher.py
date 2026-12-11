@@ -201,9 +201,6 @@ def process_one(state: RepoState, svc: Services) -> None:
             except adapters.AdapterError as exc:
                 logger.error("Cannot classify #%d, retrying next poll: %s", req.issue, exc)
                 return
-        if state.issue_kinds[req.issue] == "pr":
-            _finish(state, svc, rid, SKIPPED, "pull request")
-            continue
         try:
             thread = svc.fetch_thread(req.issue)
         except adapters.AdapterError as exc:
@@ -235,7 +232,8 @@ def process_one(state: RepoState, svc: Services) -> None:
 def _answer(
     state: RepoState, svc: Services, rid: int, req: Request, target: Comment, thread: list[Comment]
 ) -> None:
-    logger.info("Answering request %d on issue #%d (%s)", rid, req.issue, target.url)
+    kind = "PR" if state.issue_kinds.get(req.issue) == "pr" else "Issue"
+    logger.info("Answering request %d on %s #%d (%s)", rid, kind, req.issue, target.url)
     try:
         answer = svc.ask(logic.build_prompt(target, thread))
         leak = logic.find_secret(answer)
@@ -282,14 +280,15 @@ def report_dry_run(state: RepoState | None, svc: Services, reported: set[int]) -
 
 
 def report_issue(svc: Services, issue: int) -> None:
-    """Debug view of one issue thread. Read-only; ignores the operating state."""
+    """Debug view of one Issue or PR thread. Read-only; ignores the operating state."""
+    kind = "PR" if svc.issue_kind(issue) == "pr" else "Issue"
     thread = svc.fetch_thread(issue)
     answered = logic.answered_requests(thread)
     requests = [c for c in thread if logic.is_request(c)]
     for c in requests:
         note = "answered" if (issue, c.id) in answered else "UNANSWERED"
-        logger.info("Issue #%d request %d: %s (%s)", issue, c.id, note, c.url)
-    logger.info("Issue #%d: %d comment(s), %d request(s)", issue, len(thread), len(requests))
+        logger.info("%s #%d request %d: %s (%s)", kind, issue, c.id, note, c.url)
+    logger.info("%s #%d: %d comment(s), %d request(s)", kind, issue, len(thread), len(requests))
 
 
 def run_loop(

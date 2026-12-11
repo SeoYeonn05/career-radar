@@ -63,7 +63,7 @@ _COMMENT_JQ = ".[] | {id, body, user: .user.login, author_association, html_url,
 
 
 def fetch_repo_comments_page(repo: str, page: int) -> list[dict]:
-    """One page (100, newest first) of repository-wide issue comments. Read-only."""
+    """One page (100, newest first) of repository-wide Issue and PR comments. Read-only."""
     _check_target(repo, 1)
     endpoint = f"repos/{repo}/issues/comments?sort=created&direction=desc&per_page=100&page={int(page)}"
     out = _run(["gh", "api", endpoint, "--jq", _COMMENT_JQ], input_text=None, timeout=GH_TIMEOUT_SECONDS)
@@ -71,7 +71,7 @@ def fetch_repo_comments_page(repo: str, page: int) -> list[dict]:
 
 
 def fetch_issue_thread(repo: str, issue: int) -> list[Comment]:
-    """All comments of ONE issue (read-only). The issue body is not included."""
+    """All comments in ONE Issue or PR conversation (read-only). The body is not included."""
     _check_target(repo, issue)
     out = _run(
         ["gh", "api", "--paginate", f"repos/{repo}/issues/{issue}/comments", "--jq", _COMMENT_JQ],

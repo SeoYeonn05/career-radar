@@ -102,16 +102,16 @@ def answered_requests(comments: Iterable[Comment]) -> set[tuple[int, int]]:
 def _issue_comment_url_re(repo: str) -> re.Pattern[str]:
     owner_repo = re.escape(repo)
     return re.compile(
-        rf"https://github\.com/(?i:{owner_repo})/issues/([0-9]+)#issuecomment-([0-9]+)"
+        rf"https://github\.com/(?i:{owner_repo})/(?:issues|pull)/([0-9]+)#issuecomment-([0-9]+)"
     )
 
 
 def parse_repo_comments(repo: str, raw: Iterable[dict]) -> tuple[list[Comment], int]:
-    """Convert repository-wide API records to plain-Issue comments.
+    """Convert repository-wide API records to Issue and PR conversation comments.
 
     Fails closed: a record is accepted only if its html_url is exactly
-    /issues/{n}#issuecomment-{id} with the same id as the record. PR conversation
-    comments (/pull/...) and anything unexpected are counted as rejected.
+    /issues/{n}#issuecomment-{id} or /pull/{n}#issuecomment-{id}, with the same id
+    as the record. Other URLs are counted as rejected.
     Raises ValueError for records missing required fields.
     """
     url_re = _issue_comment_url_re(repo)

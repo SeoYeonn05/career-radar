@@ -1,7 +1,7 @@
 """Pure logic for the Relay Inbox: validate a Claude review comment event, render the
 Inbox copy, parse it back, and detect an already-relayed event. No I/O here.
 
-Flow: a trusted `[CR-CLAUDE-REVIEW]` comment on a plain Issue is copied by GitHub Actions
+Flow: a trusted `[CR-CLAUDE-REVIEW]` comment on an Issue or PR is copied by GitHub Actions
 into one dedicated Inbox issue. Tampermonkey watches only that issue.
 
 Inbox comment layout (v1), identical for Python and the userscript (shared golden files):
@@ -120,8 +120,9 @@ def decide(event: object, repo: str, inbox_issue: int | None) -> Decision:
         return _skip("malformed-event")
     if repository.get("full_name") != repo:
         return _skip("wrong-repository")
-    if issue.get("pull_request") is not None:
-        return _skip("pull-request")
+    pull_request = issue.get("pull_request")
+    if pull_request is not None and not isinstance(pull_request, dict):
+        return _skip("malformed-event")
     issue_number = _positive_int(issue.get("number"))
     comment_id = _positive_int(comment.get("id"))
     if issue_number is None or comment_id is None:
@@ -145,7 +146,8 @@ def decide(event: object, repo: str, inbox_issue: int | None) -> Decision:
         return _skip("chatgpt-request")
     if marker != CLAUDE_MARKER:
         return _skip("no-marker")
-    expected_url = f"https://github.com/{repo}/issues/{issue_number}#issuecomment-{comment_id}"
+    route = "pull" if pull_request is not None else "issues"
+    expected_url = f"https://github.com/{repo}/{route}/{issue_number}#issuecomment-{comment_id}"
     if url != expected_url:
         return _skip("malformed-url")
     if not isinstance(created_at, str) or not _ISO_RE.fullmatch(created_at):
@@ -209,7 +211,7 @@ def render_inbox_comment(source: SourceComment) -> str:
     fence = _fence_for(body)
     summary = (
         f"원본: {source.url} | 작성자: @{source.author} | 시각: {source.created_at} | "
-        f"Issue #{source.issue} | 댓글 ID {source.comment_id}"
+        f"{'PR' if '/pull/' in source.url else 'Issue'} #{source.issue} | 댓글 ID {source.comment_id}"
     )
     if truncated:
         summary += f"\n본문이 {MAX_BODY_CHARS}자에서 잘렸습니다. 전체는 원본 링크를 확인하세요."
@@ -279,7 +281,9 @@ def _validate_meta(raw: object) -> RelayMeta | None:
         return None
     if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
         return None
-    if url != f"https://github.com/{repo}/issues/{issue}#issuecomment-{comment_id}":
+    expected_issue_url = f"https://github.com/{repo}/issues/{issue}#issuecomment-{comment_id}"
+    expected_pr_url = f"https://github.com/{repo}/pull/{issue}#issuecomment-{comment_id}"
+    if url not in (expected_issue_url, expected_pr_url):
         return None
     return RelayMeta(repo, issue, comment_id, author, association, created_at, url, sha, truncated)
 
