@@ -33,6 +33,7 @@ class Request:
     issue: int
     created_at: str
     status: str = PENDING
+    attempts: int = 0
 
 
 @dataclass
@@ -41,7 +42,7 @@ class RepoState:
     cursor_created_at: str
     cursor_id: int
     requests: dict[int, Request] = field(default_factory=dict)  # also the global dedupe set
-    issue_attempts: dict[int, int] = field(default_factory=dict)  # Claude attempts per issue
+    issue_attempts: dict[int, int] = field(default_factory=dict)  # historical total per issue; not a request gate
     daily_date: str = ""  # KST date (YYYY-MM-DD) the daily counter belongs to
     daily_count: int = 0
     issue_kinds: dict[int, str] = field(default_factory=dict)  # "issue" or "pr"
@@ -65,7 +66,7 @@ def _to_json(state: RepoState) -> dict:
     return {
         "cursor": {"created_at": state.cursor_created_at, "id": state.cursor_id},
         "requests": {
-            str(rid): {"issue": r.issue, "created_at": r.created_at, "status": r.status}
+            str(rid): {"issue": r.issue, "created_at": r.created_at, "status": r.status, "attempts": r.attempts}
             for rid, r in sorted(state.requests.items())
         },
         "issue_attempts": {str(k): v for k, v in sorted(state.issue_attempts.items())},
@@ -79,7 +80,10 @@ def _from_json(entry: dict) -> RepoState:
     for rid, r in entry["requests"].items():
         if r["status"] not in STATUSES:
             raise ValueError(f"unknown status {r['status']!r}")
-        requests[int(rid)] = Request(int(r["issue"]), r["created_at"], r["status"])
+        attempts = int(r.get("attempts", 0))  # backward-compatible with existing v2 state files
+        if attempts < 0:
+            raise ValueError(f"negative attempt count for request {rid!r}")
+        requests[int(rid)] = Request(int(r["issue"]), r["created_at"], r["status"], attempts)
     return RepoState(
         cursor_created_at=entry["cursor"]["created_at"],
         cursor_id=int(entry["cursor"]["id"]),
