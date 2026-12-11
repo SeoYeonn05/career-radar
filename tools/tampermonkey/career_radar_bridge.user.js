@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Career Radar GitHub to ChatGPT Bridge
 // @namespace    https://github.com/SeoYeonn05/career-radar
-// @version      0.3.0
+// @version      0.3.1
 // @description  Watches only the Career Radar Relay Inbox issue and forwards its Claude review copies to one selected ChatGPT conversation. Auto-send is OFF until you enable it.
 // @match        https://chatgpt.com/*
 // @grant        GM_getValue
@@ -620,6 +620,57 @@
     return { pollOnce: pollOnce, pollIfLeader: pollIfLeader, holdsLease: holdsLease, rate: rate };
   }
 
+  // Find the send control associated with the active composer. Prefer the composer's own
+  // form, then walk every ancestor (the old fixed eight-level walk missed deeper DOM layouts).
+  // In a form-less layout, only semantic send controls are accepted; generic submit buttons
+  // are never searched globally, to avoid clicking an unrelated form.
+  function findSendButton(el, doc) {
+    if (!el || !doc) return null;
+
+    var form = typeof el.closest === "function" ? el.closest("form") : null;
+    var semanticSelectors = [
+      'button[data-testid="send-button"]',
+      'button[data-testid*="send"]',
+      'button[aria-label="보내기"]',
+      'button[aria-label="Send"]',
+      'button[aria-label="프롬프트 보내기"]',
+      'button[aria-label="Send prompt"]',
+      'button[aria-label*="보내기"]',
+      'button[aria-label*="Send"]'
+    ];
+
+    function search(container, expectedForm, includeSubmit) {
+      if (!container || typeof container.querySelectorAll !== "function") return null;
+      var selectors = semanticSelectors.slice();
+      if (includeSubmit) selectors.push('button[type="submit"]');
+      var disabledFallback = null;
+      for (var i = 0; i < selectors.length; i++) {
+        var candidates = container.querySelectorAll(selectors[i]);
+        for (var j = 0; j < candidates.length; j++) {
+          var candidate = candidates[j];
+          if (!candidate || typeof candidate.getClientRects !== "function" || !candidate.getClientRects().length) continue;
+          if (typeof candidate.closest === "function" && candidate.closest("#cr-bridge-chatgpt-panel")) continue;
+          if (expectedForm && typeof candidate.closest === "function" && candidate.closest("form") !== expectedForm) continue;
+          var ariaDisabled = typeof candidate.getAttribute === "function" && candidate.getAttribute("aria-disabled") === "true";
+          if (candidate.disabled !== true && !ariaDisabled) return candidate;
+          if (!disabledFallback) disabledFallback = candidate;
+        }
+      }
+      return disabledFallback;
+    }
+
+    if (form) return search(form, form, true);
+
+    var node = el.parentElement;
+    while (node) {
+      var found = search(node, null, false);
+      if (found) return found;
+      if (doc.body && node === doc.body) break;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
   // ---------- delivery confirmation ----------
 
   // After clicking send: "sent" only when the composer is empty AND the unique delivery token is
@@ -653,6 +704,7 @@
     parseInboxSetting: parseInboxSetting,
     inboxIssueProblem: inboxIssueProblem,
     confirmDelivery: confirmDelivery,
+    findSendButton: findSendButton,
     releaseClaim: releaseClaim,
     pruneInbox: pruneInbox,
     pruneOutbox: pruneOutbox,
@@ -1054,21 +1106,8 @@
       return null;
     }
 
-    // Search outward from the composer so the lookup does not rely on one container attribute.
     function sendButton() {
-      var el = composer();
-      var selectors = [
-        'button[data-testid="send-button"]', 'button[aria-label="보내기"]', 'button[aria-label="Send"]',
-        'button[aria-label="프롬프트 보내기"]', 'button[aria-label="Send prompt"]', 'button[type="submit"]'
-      ];
-      var node = el;
-      for (var depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-        for (var i = 0; i < selectors.length; i++) {
-          var found = node.querySelector(selectors[i]);
-          if (found && !found.closest("#cr-bridge-chatgpt-panel")) return found;
-        }
-      }
-      return null;
+      return findSendButton(composer(), document);
     }
 
     function generating() {
@@ -1170,7 +1209,7 @@
         "현재 경로: " + location.pathname + (isConversationPath(location.pathname) ? "" : " (저장된 대화가 아님)"),
         "수신 대상: " + (target || "미지정") + (target && !isConversationPath(target) ? " (유효하지 않음)" : "") + (selected() ? " · 이 탭이 수신 대상" : ""),
         "입력창: " + (el ? "찾음" : "못 찾음") + (el && readComposer(el).trim() ? " (작성 중인 내용 있음)" : ""),
-        "보내기 버튼: " + (send ? (send.disabled ? "찾음(비활성)" : "찾음") : "못 찾음 (입력 전에는 정상일 수 있음)"),
+        "보내기 버튼: " + (send ? ((send.disabled || (send.getAttribute && send.getAttribute("aria-disabled") === "true")) ? "찾음(비활성)" : "찾음") : "못 찾음 (입력 전에는 정상일 수 있음)"),
         "응답 생성 중: " + (generating() ? "예" : "아니오"),
         "마지막 확인: " + (lastPoll.at || "없음") + (lastPoll.error ? " · 오류: " + lastPoll.error : "") +
           (lastPoll.result && !lastPoll.error ? " · 새 댓글 " + lastPoll.result.added + "개, 무시 " + lastPoll.result.rejected + "개" : "")
@@ -1229,7 +1268,7 @@
         if (!send) {
           throw new Error("메시지는 입력됐지만 보내기 버튼을 찾지 못했습니다. 입력창의 내용을 지우지 말고 수동 전송 여부를 확인해 주세요.");
         }
-        if (send.disabled) {
+        if (send.disabled || (send.getAttribute && send.getAttribute("aria-disabled") === "true")) {
           throw new Error("보내기 버튼이 비활성화 상태입니다. 메시지 입력 내용을 확인해 주세요.");
         }
 
