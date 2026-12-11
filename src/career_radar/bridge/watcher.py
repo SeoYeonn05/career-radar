@@ -49,7 +49,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_REPO = "SeoYeonn05/career-radar"
 MIN_INTERVAL_SECONDS = 5
 KST = ZoneInfo("Asia/Seoul")
-MAX_REQUEST_ATTEMPTS = 3  # attempts for one request after an interrupted run
+MAX_REQUEST_ATTEMPTS = 5  # attempts for one request after an interrupted run
 MAX_DAILY_ATTEMPTS = 20  # Claude attempts per KST day, whole repository
 EMPTY_CURSOR = Cursor("1970-01-01T00:00:00Z", 0)
 
