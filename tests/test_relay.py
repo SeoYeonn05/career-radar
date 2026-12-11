@@ -28,7 +28,7 @@ def make_event(body: str = f"{MARKER}\n\nhi", **over) -> dict:
             "user": {"login": "SeoYeonn05", "type": "User"},
             "author_association": "OWNER",
             "created_at": "2026-12-11T01:02:03Z",
-            "html_url": f"https://github.com/{REPO}/{'pull' if event['issue'].get('pull_request') is not None else 'issues'}/{number}#issuecomment-{comment_id}",
+            "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-{comment_id}",
         },
     }
     for path, value in over.items():
