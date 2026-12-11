@@ -66,6 +66,7 @@ class Services:
     post: Callable[[int, str], str]
     save: Callable[[RepoState], None]
     now: Callable[[], datetime]
+    fetch_pr_context: Callable[[int], str] | None = None
 
 
 def build_services(repo: str, state_path: Path) -> Services:
@@ -78,6 +79,7 @@ def build_services(repo: str, state_path: Path) -> Services:
         post=lambda issue, body: adapters.post_comment(repo, issue, body),
         save=lambda state: save_repo_state(state_path, repo, state),
         now=lambda: datetime.now(UTC),
+        fetch_pr_context=lambda pr: adapters.fetch_pr_review_context(repo, pr),
     )
 
 
@@ -213,6 +215,16 @@ def process_one(state: RepoState, svc: Services) -> None:
         if (req.issue, rid) in logic.answered_requests(thread):
             _finish(state, svc, rid, HANDLED, "reply already exists")
             continue
+        pr_context = None
+        if state.issue_kinds.get(req.issue) == "pr":
+            if svc.fetch_pr_context is None:
+                logger.error("Cannot review PR #%d: no PR-context adapter is configured; request stays pending", req.issue)
+                return
+            try:
+                pr_context = svc.fetch_pr_context(req.issue)
+            except adapters.AdapterError as exc:
+                logger.error("Cannot fetch PR review context for #%d; request stays pending: %s", req.issue, exc)
+                return
         blocker = _reserve_attempt(state, svc, req.issue)
         if blocker == "daily":
             logger.warning("Daily limit (%d) reached; requests stay pending", MAX_DAILY_ATTEMPTS)
@@ -225,17 +237,24 @@ def process_one(state: RepoState, svc: Services) -> None:
             continue
         if blocker == "save":
             return
-        _answer(state, svc, rid, req, target, thread)
+        _answer(state, svc, rid, req, target, thread, pr_context=pr_context)
         return  # at most one Claude run per poll
 
 
 def _answer(
-    state: RepoState, svc: Services, rid: int, req: Request, target: Comment, thread: list[Comment]
+    state: RepoState,
+    svc: Services,
+    rid: int,
+    req: Request,
+    target: Comment,
+    thread: list[Comment],
+    *,
+    pr_context: str | None = None,
 ) -> None:
     kind = "PR" if state.issue_kinds.get(req.issue) == "pr" else "Issue"
     logger.info("Answering request %d on %s #%d (%s)", rid, kind, req.issue, target.url)
     try:
-        answer = svc.ask(logic.build_prompt(target, thread))
+        answer = svc.ask(logic.build_prompt(target, thread, pr_context=pr_context))
         leak = logic.find_secret(answer)
         if leak:
             raise adapters.AdapterError(f"answer looks like it contains a credential ({leak})")
