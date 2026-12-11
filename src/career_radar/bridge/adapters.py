@@ -10,7 +10,7 @@ from career_radar.bridge.logic import SYSTEM_PROMPT, Comment, parse_thread_comme
 GH_TIMEOUT_SECONDS = 30
 CLAUDE_TIMEOUT_SECONDS = 300
 GH_DIFF_TIMEOUT_SECONDS = 90
-MAX_PR_DIFF_CHARS = 320_000
+MAX_PR_DIFF_CHARS = 300_000
 CLAUDE_MAX_BUDGET_USD = "1"
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -170,7 +170,7 @@ def fetch_pr_review_context(repo: str, pr_number: int) -> str:
             for item in all_runs
             if isinstance(item, dict) and item.get("head_sha") == head_sha
         ]
-        actions = {"lookup": "ok", "head_sha": head_sha, "runs": runs}
+        actions = {"lookup": "ok", "head_sha": head_sha, "runs": runs[:20]}
     except (AdapterError, json.JSONDecodeError, ValueError, AttributeError) as exc:
         actions = {"lookup": "unavailable", "head_sha": head_sha, "reason": str(exc)}
 
