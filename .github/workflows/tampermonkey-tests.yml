@@ -11,6 +11,7 @@ on:
       - "tests/test_bridge.py"
       - "tests/test_relay.py"
       - "tests/fixtures/relay_golden.json"
+      - ".github/workflows/relay-claude-comments.yml"
       - ".github/workflows/tampermonkey-tests.yml"
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - "tests/test_bridge.py"
       - "tests/test_relay.py"
       - "tests/fixtures/relay_golden.json"
+      - ".github/workflows/relay-claude-comments.yml"
       - ".github/workflows/tampermonkey-tests.yml"
 
 permissions:
