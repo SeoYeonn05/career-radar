@@ -201,9 +201,6 @@ def process_one(state: RepoState, svc: Services) -> None:
             except adapters.AdapterError as exc:
                 logger.error("Cannot classify #%d, retrying next poll: %s", req.issue, exc)
                 return
-        if state.issue_kinds[req.issue] == "pr":
-            _finish(state, svc, rid, SKIPPED, "pull request")
-            continue
         try:
             thread = svc.fetch_thread(req.issue)
         except adapters.AdapterError as exc:
@@ -235,7 +232,8 @@ def process_one(state: RepoState, svc: Services) -> None:
 def _answer(
     state: RepoState, svc: Services, rid: int, req: Request, target: Comment, thread: list[Comment]
 ) -> None:
-    logger.info("Answering request %d on issue #%d (%s)", rid, req.issue, target.url)
+    kind = "PR" if state.issue_kinds.get(req.issue) == "pr" else "Issue"
+    logger.info("Answering request %d on %s #%d (%s)", rid, kind, req.issue, target.url)
     try:
         answer = svc.ask(logic.build_prompt(target, thread))
         leak = logic.find_secret(answer)
