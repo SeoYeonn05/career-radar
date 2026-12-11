@@ -32,4 +32,17 @@ def test_corrupt_state_fails_closed(tmp_path):
 def test_total_call_limit_is_atomic_and_hard(tmp_path):
  s=TaskExecutionStore(tmp_path/"private"); s.create("15-6",limits(max_calls_total=1,max_calls_per_kind={CallKind.DESIGN.value:1}),NOW)
  s.reserve_call("15-6","a",CallKind.DESIGN,NOW)
+ s.record_call_result("15-6","a",0.1,NOW)
  with pytest.raises(BudgetExceeded): s.reserve_call("15-6","b",CallKind.DESIGN,NOW)
+def test_orphaned_pending_call_blocks_and_can_only_be_closed_unknown(tmp_path):
+ s=TaskExecutionStore(tmp_path/"private"); s.create("15-7",limits(),NOW)
+ s.reserve_call("15-7","orphan",CallKind.IMPLEMENT,NOW)
+ with pytest.raises(ExecutionStoreError,match="no result"): s.reserve_call("15-7","retry",CallKind.IMPLEMENT,NOW)
+ s.mark_call_unknown("15-7","orphan",NOW)
+ with pytest.raises(BudgetExceeded): s.reserve_call("15-7","never-retry",CallKind.IMPLEMENT,NOW)
+def test_call_kind_and_cost_integrity_are_checked(tmp_path):
+ root=tmp_path/"private"; s=TaskExecutionStore(root); s.create("15-8",limits(),NOW)
+ s.reserve_call("15-8","c",CallKind.DESIGN,NOW); s.record_call_result("15-8","c",0.25,NOW)
+ p=next(root.glob("*.json")); d=json.loads(p.read_text()); d["usage"]["estimated_cost_usd"]=0.1
+ p.write_text(json.dumps(d)); p.chmod(0o600)
+ with pytest.raises(ExecutionStoreError,match="estimated cost"): s.snapshot("15-8")
