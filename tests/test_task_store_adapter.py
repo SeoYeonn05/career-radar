@@ -1,4 +1,3 @@
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -107,7 +106,7 @@ def test_approved_task_record_is_verified_and_bound_but_never_executable(tmp_pat
     assert first.schema_version == 1
     assert first.execution_permitted is False
     assert "task_record_v1_read_only" in first.blockers
-    assert first.additional_actions == ("run_tests", "commit", "push", "open_pr")
+    assert first.additional_actions == ("commit", "open_pr", "push", "run_tests")
 
 
 def test_design_or_config_change_is_denied_and_changes_execution_key(tmp_path):
