@@ -39,7 +39,7 @@ def document():
                 "implementation_review": 2, "implementation_revision": 2, "repair": 3,
             },
         },
-        "expires_at": "2026-12-12T04:00:00+09:00",
+        "expires_at": (datetime.now().astimezone() + timedelta(days=1)).isoformat(),
         "risk_notice": "host Claude is not OS isolated",
     }
 
