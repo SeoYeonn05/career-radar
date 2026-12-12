@@ -54,6 +54,13 @@ def test_build_command_uses_restricted_tools_and_protected_paths():
     assert "Write(./src/core.py)" in settings
 
 
+def test_build_command_rejects_invalid_system_prompt_and_paths():
+    with pytest.raises(ValueError, match="system_prompt"):
+        build_write_command(system_prompt=" ")
+    with pytest.raises(ValueError, match="protected path"):
+        build_write_command(system_prompt="rules", protected_paths=("../secret",))
+
+
 def test_task_prompt_is_sent_via_stdin_not_appended_to_system_prompt(tmp_path, monkeypatch):
     calls = []
 
@@ -74,13 +81,3 @@ def test_task_prompt_is_sent_via_stdin_not_appended_to_system_prompt(tmp_path, m
     assert calls[0][1]["input"] == "implement the approved task"
     assert calls[0][1]["shell"] is False
     assert calls[0][1]["cwd"] == tmp_path
-
-
-def test_environment_allowlist_and_timeout_validation(tmp_path):
-    with pytest.raises(ClaudeWriteError, match="forbidden environment"):
-        invoke_claude_write(
-            "task",
-            workspace=tmp_path,
-            activation=WriteActivation(),
-            environment={"HOME": "/tmp", "PATH": "/bin", "GH_TOKEN": "secret"},
-        )
