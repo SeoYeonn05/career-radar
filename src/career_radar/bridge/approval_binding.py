@@ -54,6 +54,7 @@ def _ordered_unique(values: tuple[str, ...], name: str) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class ExecutionScopeV2:
     task_id: str
+    task_record_id: int
     repository: str
     workspace: str
     branch: str
@@ -75,6 +76,8 @@ class ExecutionScopeV2:
 
     def __post_init__(self) -> None:
         _text(self.task_id, "task_id")
+        if isinstance(self.task_record_id, bool) or not isinstance(self.task_record_id, int) or self.task_record_id < 1:
+            raise BindingError("task_record_id must be a positive integer")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository):
             raise BindingError("repository must be owner/name")
         _text(self.workspace, "workspace")
@@ -120,6 +123,7 @@ class ExecutionScopeV2:
         """Return canonicalizable scope data; contains env names, never env values."""
         return {
             "task_id": self.task_id,
+            "task_record_id": self.task_record_id,
             "repository": self.repository,
             "workspace": self.workspace,
             "branch": self.branch,
