@@ -10,12 +10,14 @@ class ApprovalPromptError(RuntimeError):
 
 @dataclass(frozen=True)
 class ApprovalPlan:
-    task_id:str; title:str; repository:str; branch:str; base_sha:str; scope_digest:str
+    task_id:str; task_record_id:int; title:str; repository:str; branch:str; base_sha:str; scope_digest:str
     expires_at:datetime; actions:tuple[str,...]; risk_notice:str; design_digest:str
     allow_paths:tuple[str,...]; protected_paths:tuple[str,...]; test_commands:tuple[tuple[str,...],...]
     container_image_digest:str; test_network_policy:str; claude_network_policy:str
     mount_policy:tuple[str,...]; allowed_env_names:tuple[str,...]; limits_summary:tuple[str,...]
     def __post_init__(self):
+        if isinstance(self.task_record_id, bool) or not isinstance(self.task_record_id, int) or self.task_record_id < 1:
+            raise ValueError("task_record_id must be a positive integer")
         for name in ("task_id","title","repository","branch","base_sha","scope_digest","risk_notice","design_digest",
                      "container_image_digest","test_network_policy","claude_network_policy"):
             value=getattr(self,name)
@@ -43,7 +45,7 @@ def request_local_approval(plan:ApprovalPlan,*,stdin:TextIO,stdout:TextIO,now:da
     if now>=plan.expires_at: raise ApprovalPromptError("approval plan has expired")
     stdout.write("\nCAREER RADAR TASK APPROVAL\n")
     for label,value in (
-        ("Task",f"{plan.task_id} | {plan.title}"),("Repository",plan.repository),("Branch",plan.branch),
+        ("Task",f"{plan.task_id} | {plan.title}"),("Task Record ID",str(plan.task_record_id)),("Repository",plan.repository),("Branch",plan.branch),
         ("Base SHA",plan.base_sha),("Design digest",plan.design_digest),("Scope digest",plan.scope_digest),
         ("Allowed paths",", ".join(plan.allow_paths) or "(none)"),
         ("Protected paths",", ".join(plan.protected_paths) or "(none)"),
