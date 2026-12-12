@@ -178,8 +178,6 @@ def test_task_inspect_cli_reports_read_only_pr_b_gate(tmp_path, monkeypatch, cap
         str(path),
         "--task-store",
         str(tmp_path / "tasks"),
-        "--task-record-id",
-        "123",
     ])
 
     assert result == 0
