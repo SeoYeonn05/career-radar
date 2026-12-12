@@ -80,6 +80,8 @@ def inspect_task_execution_binding(
         raise TaskBindingError("record_id must be a positive integer")
     if not isinstance(scope, ExecutionScopeV2):
         raise TaskBindingError("scope must be an ExecutionScopeV2")
+    if record_id != scope.task_record_id:
+        raise TaskBindingError("record_id differs from the Task Record ID bound into the approved scope")
     if not isinstance(store, TaskStore):
         raise TaskBindingError("store must be a TaskStore")
 
