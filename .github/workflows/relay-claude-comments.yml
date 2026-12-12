@@ -1,4 +1,4 @@
-# Relay Inbox: copy a trusted [CR-CLAUDE-REVIEW] Issue comment into one dedicated Inbox issue,
+# Relay Inbox: copy a trusted [CR-CLAUDE-REVIEW] Issue or PR comment into one dedicated Inbox issue,
 # which the Tampermonkey script watches. Set the repository variable RELAY_INBOX_ISSUE to the
 # Inbox issue number (Settings > Secrets and variables > Actions > Variables). Never hardcode it.
 #
@@ -25,7 +25,6 @@ jobs:
     # Coarse prefilter only; relay_action.py does the precise, fail-closed validation.
     if: >-
       github.repository == 'SeoYeonn05/career-radar' &&
-      github.event.issue.pull_request == null &&
       github.event.comment.user.type != 'Bot' &&
       contains(github.event.comment.body, '[CR-CLAUDE-REVIEW]')
     runs-on: ubuntu-latest

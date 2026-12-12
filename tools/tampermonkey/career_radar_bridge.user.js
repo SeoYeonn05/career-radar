@@ -97,7 +97,9 @@
     if (TRUSTED[meta.association] !== true) return null;
     if (typeof meta.created_at !== "string" || !ISO_RE.test(meta.created_at)) return null;
     if (typeof meta.body_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(meta.body_sha256)) return null;
-    if (meta.url !== "https://github.com/" + FULL + "/issues/" + meta.issue + "#issuecomment-" + meta.comment_id) return null;
+    var issueUrl = "https://github.com/" + FULL + "/issues/" + meta.issue + "#issuecomment-" + meta.comment_id;
+    var pullUrl = "https://github.com/" + FULL + "/pull/" + meta.issue + "#issuecomment-" + meta.comment_id;
+    if (meta.url !== issueUrl && meta.url !== pullUrl) return null;
     return meta;
   }
 

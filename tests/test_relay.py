@@ -40,6 +40,9 @@ def make_event(body: str = f"{MARKER}\n\nhi", **over) -> dict:
             target.pop(leaf, None)
         else:
             target[leaf] = value
+    if "comment__html_url" not in over:
+        route = "pull" if event["issue"].get("pull_request") is not None else "issues"
+        event["comment"]["html_url"] = f"https://github.com/{REPO}/{route}/{number}#issuecomment-{comment_id}"
     return event
 
 
@@ -57,12 +60,22 @@ def test_valid_event_is_accepted_with_original_comment_id():
     assert decision.source.comment_id == 777 and decision.source.issue == 5
 
 
+def test_valid_pr_comment_event_is_accepted_and_keeps_pull_url():
+    event = make_event(issue__pull_request={"url": f"https://api.github.com/repos/{REPO}/pulls/5"})
+    decision = relay.decide(event, REPO, INBOX)
+    assert decision.reason == "ok"
+    assert decision.source is not None
+    assert decision.source.url == f"https://github.com/{REPO}/pull/5#issuecomment-777"
+    rendered = relay.render_inbox_comment(decision.source)
+    assert f"PR #5 | 댓글 ID 777" in rendered
+    assert relay.parse_inbox_comment(rendered) is not None
+
+
 @pytest.mark.parametrize(
     ("over", "reason"),
     [
         ({"action": "edited"}, "not-created"),
         ({"action": "deleted"}, "not-created"),
-        ({"issue__pull_request": {"url": "x"}}, "pull-request"),
         ({"repository__full_name": "other/repo"}, "wrong-repository"),
         ({"number": INBOX, "comment_id": 5}, "inbox-issue"),
         ({"comment__user__type": "Bot"}, "not-a-user"),
@@ -343,10 +356,11 @@ def workflow_text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def test_workflow_triggers_only_on_created_issue_comments():
+def test_workflow_triggers_on_created_issue_and_pr_comments():
     text = workflow_text()
     assert re.search(r"^on:\n  issue_comment:\n    types: \[created\]\n", text, re.M)
     assert "pull_request_target" not in text and "workflow_run" not in text
+    assert "github.event.issue.pull_request == null" not in text
 
 
 def test_workflow_permissions_are_minimal():
