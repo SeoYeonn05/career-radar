@@ -13,6 +13,7 @@ def document():
         "title": "Implement task-scoped runner",
         "scope": {
             "task_id": "15-1",
+            "task_record_id": 123,
             "repository": "SeoYeonn05/career-radar",
             "workspace": "/tmp/work",
             "branch": "cr/task-15-1",
