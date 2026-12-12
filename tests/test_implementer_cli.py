@@ -145,3 +145,44 @@ def test_reconcile_unknown_requires_tty_and_blocks_next_call(tmp_path, monkeypat
     result = json.loads(rendered[rendered.index("{"):])
     assert result["call_marked_unknown"] is True
     assert result["future_claude_calls_blocked"] is True
+
+
+
+def test_task_inspect_cli_reports_read_only_pr_b_gate(tmp_path, monkeypatch, capsys):
+    from career_radar.bridge.task_store_adapter import TaskExecutionBinding
+
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(document()), encoding="utf-8")
+    store = object()
+    monkeypatch.setattr(implementer_cli, "TaskStore", lambda root: store)
+    monkeypatch.setattr(
+        implementer_cli,
+        "inspect_task_execution_binding",
+        lambda received_store, **kwargs: TaskExecutionBinding(
+            repository="SeoYeonn05/career-radar",
+            task_record_id=123,
+            issue=15,
+            task_status="approved",
+            approval_epoch="open",
+            approval_digest="sha256:" + "a" * 64,
+            scope_digest="b" * 64,
+            execution_key="cr-exec-v2-" + "c" * 64,
+            implementation_denial=None,
+            additional_actions=("run_tests", "commit"),
+        ),
+    )
+
+    result = main([
+        "task-inspect",
+        str(path),
+        "--task-store",
+        str(tmp_path / "tasks"),
+        "--task-record-id",
+        "123",
+    ])
+
+    assert result == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["task_record"]["approval_epoch"] == "open"
+    assert output["execution_permitted"] is False
+    assert output["additional_actions_not_authorized_by_pr_b"] == ["run_tests", "commit"]
