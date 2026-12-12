@@ -31,6 +31,10 @@ class ApprovalIntentRecord:
     approved_at: datetime
     expires_at: datetime
     actions: tuple[str, ...]
+    task_record_id: int | None = None
+    approval_epoch: str | None = None
+    approval_digest: str | None = None
+    execution_key: str | None = None
     signer_status: str = "pending_spike_3"
     execution_permitted: bool = False
 
@@ -53,6 +57,20 @@ class ApprovalIntentRecord:
             not isinstance(item, str) or not item for item in self.actions
         ):
             raise ValueError("actions must be a non-empty tuple")
+        binding = (self.task_record_id, self.approval_epoch, self.approval_digest, self.execution_key)
+        if all(value is None for value in binding):
+            pass  # Legacy audit records remain readable; new CLI records always bind a Task Record.
+        elif (
+            isinstance(self.task_record_id, bool)
+            or not isinstance(self.task_record_id, int)
+            or self.task_record_id < 1
+            or self.approval_epoch != "open"
+            or not isinstance(self.approval_digest, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.approval_digest)
+            or not isinstance(self.execution_key, str)
+            or not re.fullmatch(r"cr-exec-v2-[0-9a-f]{64}", self.execution_key)
+        ):
+            raise ValueError("Task Record binding must contain an open epoch, approval digest and execution key")
         if self.signer_status != "pending_spike_3" or self.execution_permitted is not False:
             raise ValueError("approval intent cannot authorize execution")
 
@@ -62,7 +80,11 @@ class ApprovalIntentStore:
 
     _FIELDS = {
         "task_id", "scope_digest", "nonce", "execution_id", "approved_at", "expires_at",
-        "actions", "signer_status", "execution_permitted",
+        "actions", "task_record_id", "approval_epoch", "approval_digest", "execution_key",
+        "signer_status", "execution_permitted",
+    }
+    _LEGACY_FIELDS = _FIELDS - {
+        "task_record_id", "approval_epoch", "approval_digest", "execution_key",
     }
 
     def __init__(self, root: Path):
@@ -127,6 +149,10 @@ class ApprovalIntentStore:
             "approved_at": record.approved_at.isoformat(),
             "expires_at": record.expires_at.isoformat(),
             "actions": list(record.actions),
+            "task_record_id": record.task_record_id,
+            "approval_epoch": record.approval_epoch,
+            "approval_digest": record.approval_digest,
+            "execution_key": record.execution_key,
             "signer_status": record.signer_status,
             "execution_permitted": False,
         }
@@ -135,16 +161,26 @@ class ApprovalIntentStore:
     def _parse(cls, data: object, task_id: str, line_number: int) -> ApprovalIntentRecord:
         if (
             not isinstance(data, dict)
-            or set(data) != cls._FIELDS
+            or set(data) not in (cls._FIELDS, cls._LEGACY_FIELDS)
             or data.get("task_id") != task_id
             or data.get("execution_permitted") is not False
         ):
             raise ApprovalIntentError(f"approval intent record {line_number} has invalid identity or execution gate")
         try:
             return ApprovalIntentRecord(
-                data["task_id"], data["scope_digest"], data["nonce"], data["execution_id"],
-                datetime.fromisoformat(data["approved_at"]), datetime.fromisoformat(data["expires_at"]),
-                tuple(data["actions"]), data["signer_status"], data["execution_permitted"],
+                task_id=data["task_id"],
+                scope_digest=data["scope_digest"],
+                nonce=data["nonce"],
+                execution_id=data["execution_id"],
+                approved_at=datetime.fromisoformat(data["approved_at"]),
+                expires_at=datetime.fromisoformat(data["expires_at"]),
+                actions=tuple(data["actions"]),
+                task_record_id=data.get("task_record_id"),
+                approval_epoch=data.get("approval_epoch"),
+                approval_digest=data.get("approval_digest"),
+                execution_key=data.get("execution_key"),
+                signer_status=data["signer_status"],
+                execution_permitted=data["execution_permitted"],
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ApprovalIntentError(f"approval intent record {line_number} is invalid") from exc

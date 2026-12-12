@@ -3,6 +3,7 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
+import re
 from typing import Callable,TextIO
 
 class ApprovalPromptError(RuntimeError):
@@ -15,6 +16,7 @@ class ApprovalPlan:
     allow_paths:tuple[str,...]; protected_paths:tuple[str,...]; test_commands:tuple[tuple[str,...],...]
     container_image_digest:str; test_network_policy:str; claude_network_policy:str
     mount_policy:tuple[str,...]; allowed_env_names:tuple[str,...]; limits_summary:tuple[str,...]
+    approval_epoch:str|None=None; approval_digest:str|None=None
     def __post_init__(self):
         if isinstance(self.task_record_id, bool) or not isinstance(self.task_record_id, int) or self.task_record_id < 1:
             raise ValueError("task_record_id must be a positive integer")
@@ -29,6 +31,14 @@ class ApprovalPlan:
             value=getattr(self,name)
             if not isinstance(value,tuple) or any(not isinstance(x,str) or not x or any(c in x for c in "\r\n") for x in value):
                 raise ValueError(f"{name} must be a tuple of safe strings")
+        if (self.approval_epoch is None) != (self.approval_digest is None):
+            raise ValueError("approval_epoch and approval_digest must be supplied together")
+        if self.approval_epoch is not None and (
+            self.approval_epoch != "open"
+            or not isinstance(self.approval_digest, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.approval_digest)
+        ):
+            raise ValueError("Task Record approval binding is invalid")
         if not self.actions or not isinstance(self.test_commands,tuple) or not self.test_commands:
             raise ValueError("actions and test_commands must not be empty")
         if any(not isinstance(cmd,tuple) or not cmd or any(not isinstance(arg,str) or not arg or any(c in arg for c in "\r\n") for arg in cmd) for cmd in self.test_commands):
@@ -45,7 +55,10 @@ def request_local_approval(plan:ApprovalPlan,*,stdin:TextIO,stdout:TextIO,now:da
     if now>=plan.expires_at: raise ApprovalPromptError("approval plan has expired")
     stdout.write("\nCAREER RADAR TASK APPROVAL\n")
     for label,value in (
-        ("Task",f"{plan.task_id} | {plan.title}"),("Task Record ID",str(plan.task_record_id)),("Repository",plan.repository),("Branch",plan.branch),
+        ("Task",f"{plan.task_id} | {plan.title}"),("Task Record ID",str(plan.task_record_id)),
+        ("Task Record approval epoch",plan.approval_epoch or "(not bound)"),
+        ("Task Record approval digest",plan.approval_digest or "(not bound)"),
+        ("Repository",plan.repository),("Branch",plan.branch),
         ("Base SHA",plan.base_sha),("Design digest",plan.design_digest),("Scope digest",plan.scope_digest),
         ("Allowed paths",", ".join(plan.allow_paths) or "(none)"),
         ("Protected paths",", ".join(plan.protected_paths) or "(none)"),

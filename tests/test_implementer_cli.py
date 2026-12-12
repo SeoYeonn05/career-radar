@@ -2,13 +2,14 @@ from datetime import UTC, datetime, timedelta
 import json
 
 from career_radar.bridge import implementer_cli
+from career_radar.bridge.execution_budget import LimitsV2
 from career_radar.bridge.implementer_cli import CliError, load_plan, main
 
 D = "a" * 64
 
 
 def document():
-    return {
+    data = {
         "task_id": "15-1",
         "title": "Implement task-scoped runner",
         "scope": {
@@ -43,6 +44,8 @@ def document():
         "expires_at": (datetime.now().astimezone() + timedelta(days=1)).isoformat(),
         "risk_notice": "host Claude is not OS isolated",
     }
+    data["scope"]["limits_digest"] = LimitsV2(**data["limits"]).digest()
+    return data
 
 
 def test_load_plan_and_summary_exclude_env_values(tmp_path):
@@ -53,6 +56,19 @@ def test_load_plan_and_summary_exclude_env_values(tmp_path):
     assert summary["scope_digest"] == plan.scope.digest()
     assert summary["limits"]["max_elapsed_seconds"] == 2700
     assert "secret" not in json.dumps(summary).casefold()
+
+
+def test_load_plan_rejects_changed_limits_without_a_matching_digest(tmp_path):
+    data = document()
+    data["limits"]["max_calls_total"] -= 1
+    path = tmp_path / "tampered-plan.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        load_plan(path)
+    except CliError as exc:
+        assert "limits_digest" in str(exc)
+    else:
+        raise AssertionError("changed LimitsV2 values accepted under an old limits_digest")
 
 
 def test_plan_rejects_unknown_and_secret_like_fields(tmp_path):
@@ -86,9 +102,11 @@ def test_inspect_plan_is_read_only_and_execute_stays_disabled(tmp_path, capsys):
     assert "disabled" in capsys.readouterr().err
 
 
-def test_tty_approval_records_non_executable_intent(tmp_path, monkeypatch):
+def test_tty_approval_records_non_executable_intent_with_task_record_binding(tmp_path, monkeypatch):
     from io import StringIO
+    from types import SimpleNamespace
     from career_radar.bridge.approval_intent_store import ApprovalIntentStore
+    from career_radar.bridge.task_store_adapter import TaskExecutionBinding
 
     class TTY(StringIO):
         def isatty(self):
@@ -96,15 +114,66 @@ def test_tty_approval_records_non_executable_intent(tmp_path, monkeypatch):
 
     monkeypatch.setattr(implementer_cli.sys, "stdin", TTY("APPROVE 15-1\n"))
     monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
-    monkeypatch.setattr(implementer_cli, "verify_workspace", lambda spec: type("R", (), {"clean": True})())
+    workspace_checks = []
+    def verify_workspace_twice(spec):
+        workspace_checks.append(spec)
+        return SimpleNamespace(clean=True, root=Path("/tmp/work"),
+            repository="SeoYeonn05/career-radar", branch="cr/task-15-1", head_sha="b" * 40)
+    monkeypatch.setattr(implementer_cli, "verify_workspace", verify_workspace_twice)
+    binding = TaskExecutionBinding(repository="SeoYeonn05/career-radar", task_record_id=123, issue=15,
+        task_status="approved", approval_epoch="open", approval_digest="sha256:" + "e" * 64,
+        scope_digest="f" * 64, execution_key="cr-exec-v2-" + "a" * 64,
+        implementation_denial=None, additional_actions=("run_tests",))
+    monkeypatch.setattr(implementer_cli, "TaskStore", lambda root: object())
+    monkeypatch.setattr(implementer_cli, "inspect_task_execution_binding", lambda store, **kwargs: binding)
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(document()), encoding="utf-8")
     store = tmp_path / "approval-store"
-    assert main(["approve-intent", str(path), "--store-dir", str(store)]) == 0
+    assert main(["approve-intent", str(path), "--store-dir", str(store),
+                 "--task-store", str(tmp_path / "tasks")]) == 0
     record = ApprovalIntentStore(store / "approval-intents").load("15-1")
     assert record.execution_permitted is False
     assert record.signer_status == "pending_spike_3"
+    assert record.task_record_id == 123
+    assert record.approval_epoch == "open"
+    assert record.approval_digest == "sha256:" + "e" * 64
+    assert record.execution_key == "cr-exec-v2-" + "a" * 64
+    assert len(workspace_checks) == 2
     assert (store / "nonce-ledger.jsonl").exists()
+
+
+def test_tty_approval_aborts_when_task_record_changes_during_prompt(tmp_path, monkeypatch, capsys):
+    from io import StringIO
+    from types import SimpleNamespace
+    from career_radar.bridge.task_store_adapter import TaskExecutionBinding
+
+    class TTY(StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(implementer_cli.sys, "stdin", TTY("APPROVE 15-1\n"))
+    monkeypatch.setattr(implementer_cli.sys, "stdout", TTY())
+    monkeypatch.setattr(implementer_cli, "verify_workspace", lambda spec: SimpleNamespace(
+        clean=True, root=Path("/tmp/work"), repository="SeoYeonn05/career-radar",
+        branch="cr/task-15-1", head_sha="b" * 40))
+    first = TaskExecutionBinding(repository="SeoYeonn05/career-radar", task_record_id=123, issue=15,
+        task_status="approved", approval_epoch="open", approval_digest="sha256:" + "e" * 64,
+        scope_digest="f" * 64, execution_key="cr-exec-v2-" + "a" * 64,
+        implementation_denial=None, additional_actions=("run_tests",))
+    second = TaskExecutionBinding(repository="SeoYeonn05/career-radar", task_record_id=123, issue=15,
+        task_status="approved", approval_epoch="open", approval_digest="sha256:" + "9" * 64,
+        scope_digest="f" * 64, execution_key="cr-exec-v2-" + "8" * 64,
+        implementation_denial=None, additional_actions=("run_tests",))
+    bindings = iter((first, second))
+    monkeypatch.setattr(implementer_cli, "TaskStore", lambda root: object())
+    monkeypatch.setattr(implementer_cli, "inspect_task_execution_binding", lambda store, **kwargs: next(bindings))
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(document()), encoding="utf-8")
+    store = tmp_path / "approval-store"
+    assert main(["approve-intent", str(path), "--store-dir", str(store),
+                 "--task-store", str(tmp_path / "tasks")]) == 2
+    assert "changed during TTY approval" in capsys.readouterr().err
+    assert not (store / "nonce-ledger.jsonl").exists()
 
 
 def test_dry_run_checks_workspace(tmp_path, monkeypatch, capsys):

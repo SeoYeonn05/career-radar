@@ -99,7 +99,13 @@ def fetch_issue_kind(repo: str, issue: int) -> str:
     return "pr" if out == "true" else "issue"
 
 
-def fetch_pr_review_context(repo: str, pr_number: int) -> str:
+def fetch_pr_review_context(
+    repo: str,
+    pr_number: int,
+    *,
+    expected_head_sha: str | None = None,
+    expected_base_sha: str | None = None,
+) -> str:
     """Fetch exact PR metadata, complete unified diff, and Actions runs for its HEAD.
 
     GitHub content is returned as review context, not executed or treated as instructions.
@@ -125,8 +131,26 @@ def fetch_pr_review_context(repo: str, pr_number: int) -> str:
         deletions = metadata["deletions"]
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise AdapterError(f"GitHub returned incomplete PR metadata for #{pr_number}") from exc
-    if metadata.get("number") != pr_number or not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
-        raise AdapterError(f"GitHub returned an unexpected PR identity or HEAD for #{pr_number}")
+    if (
+        metadata.get("number") != pr_number
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha or "")
+        or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
+    ):
+        raise AdapterError(f"GitHub returned an unexpected PR identity, HEAD or base for #{pr_number}")
+    if expected_head_sha is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", expected_head_sha):
+            raise AdapterError("expected PR HEAD must be a full lowercase 40-character Git SHA")
+        if head_sha != expected_head_sha:
+            raise AdapterError(
+                f"PR #{pr_number} HEAD mismatch: request pinned {expected_head_sha}, GitHub now reports {head_sha}"
+            )
+    if expected_base_sha is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", expected_base_sha):
+            raise AdapterError("expected PR base must be a full lowercase 40-character Git SHA")
+        if base_sha != expected_base_sha:
+            raise AdapterError(
+                f"PR #{pr_number} base mismatch: request pinned {expected_base_sha}, GitHub now reports {base_sha}"
+            )
 
     diff = _run(
         [

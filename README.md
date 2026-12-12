@@ -24,12 +24,22 @@ Create an empty GitHub repository named `career-radar` (public or private, as yo
 
 ## GitHub comment watcher (Claude bridge)
 
-Watches **every plain Issue** of the repository for ChatGPT review requests and answers each one in the same Issue with Claude Code (`claude -p`, read-only tools). Pull-request conversation comments are ignored.
+Watches repository-wide Issue and pull-request conversation comments for ChatGPT review requests and answers each one in its original thread with Claude Code (`claude -p`, read-only tools). For a plain-Issue review hub such as Issue #26, a request may include an explicit pinned PR target block so Claude receives the PR metadata, complete diff and Actions runs while the answer stays on the Issue. This linked-Issue route is recommended when using the Relay Inbox, which intentionally relays Claude comments from plain Issues only.
 
 Protocol (shared with the Tampermonkey script; see `tests/fixtures/protocol_cases.json`):
 - A request is a comment whose **first line is exactly** `[CR-CHATGPT-REVIEW]` (a leading BOM and CRLF are normalized; spaces, quotes, code blocks and mid-body mentions do not count).
 - A reply starts with `[CR-CLAUDE-REVIEW]` and its **last non-empty line is exactly** `<!-- cr-bridge:reply-to=<request comment id> -->`.
 - Only comments from the repo OWNER/MEMBER/COLLABORATOR are used. The markers are routing labels, not authentication: both tools post as the same account.
+- A plain-Issue request can pin one same-repository PR using the exact block below. The full HEAD and base SHA are mandatory. A mismatch or a moving PR leaves the request pending; Claude is never asked to review a different snapshot.
+
+```text
+<!-- cr-pr-review-target:v1 -->
+repo: SeoYeonn05/career-radar
+number: 22
+head_sha: <40-character-head-sha>
+base_sha: <40-character-base-sha>
+<!-- /cr-pr-review-target -->
+```
 
 ```bash
 # 1. Dry-run (default): shows what exists. Writes nothing, no Claude, no posting.
@@ -50,7 +60,7 @@ Protocol (shared with the Tampermonkey script; see `tests/fixtures/protocol_case
 - Options: `--interval SECONDS` (default 30, minimum 5), `--once`, `--repo`, `--state-file`.
 - **Limits** (automatic runs only): at most 3 Claude attempts per issue, 20 per KST day for the whole repository, and 1 per poll. The attempt is counted and saved *before* Claude starts, so a crash still uses it. Requests held back by a limit stay `pending`; only `--resume-issue N` (local CLI) lifts an issue limit. The daily limit resets on the next KST date.
 - **State** (`~/.career-radar/bridge-state.json`, outside the repo, schema v2): a scan cursor plus a request queue (`pending`, `handled`, `failed`, `skipped`, `needs_attention`). The cursor and newly found requests are saved in one atomic write, and only after every page was read. Old per-issue (v1) entries are kept untouched; a copy is saved once as `bridge-state.json.v1.bak`, and their handled/failed ids are merged into the new queue by `--init-baseline`.
-- Before answering, the issue thread is read again; a request that already has a reply is marked `handled` instead of being answered twice. Claude only sees comments of that issue.
+- Before answering, the host thread is read again; a request that already has a reply is marked `handled` instead of being answered twice. Claude sees trusted comments from that host thread and, when a pinned target block is present, the separate PR snapshot for the exact requested HEAD/base SHA.
 - Dry-run (the default, also `--dry-run`) and `--issue` never change the state file. `--issue` cannot be combined with `--execute`.
 - Only one watcher can run at a time, whatever `--state-file` it uses (global `flock` on `~/.career-radar/watcher.lock`, held for the whole run). A second one exits with code 3, including dry-runs. The lock is released automatically when the process ends.
 - Logs go to the terminal (stderr). Redirect with `2>> bridge.log` if you want a file.
@@ -108,8 +118,9 @@ The Issue #15 implementation foundations and safety gates are documented in
 verification, execution budgets, approval-intent capture, nonce tracking, execution journaling,
 and restricted Git orchestration.
 
-The `career-radar-implementer execute` command remains disabled. The current implementation
-must be connected to the merged Task Store / Task Record lifecycle, and signing-key custody,
+The `career-radar-implementer execute` command remains disabled. A read-only adapter now binds
+the v2 execution sidecar to the merged PR-B Task Store / Task Record approval epoch; the full
+Task Record v2 lifecycle and action-specific execution eligibility remain unfinished. Signing-key custody,
 macOS container isolation, host-risk acceptance, and first write-mode activation remain separate
 gates. A local approval intent is an audit record, not a cryptographic signature or permission to
 execute.

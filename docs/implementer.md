@@ -51,7 +51,9 @@ The `scope` object is bound to the exact local task ID and numeric PR-B `task_re
 base branch and full base SHA, design/config digests, allow/protected paths, test argv, pinned
 container image digest, test network policy (`none`), Claude network policy
 (`host_unrestricted`), mount policy, allowed environment-variable **names**, allowed actions,
-limits digest, and policy digest.
+limits digest, and policy digest. The limits digest is SHA-256 over the canonical effective
+`LimitsV2` policy (including defaulted fields), and the CLI rejects a plan whose separately
+provided limits differ from that digest.
 
 The scope's `allowed_actions` must include `implement` and `run_tests`. Optional Git actions
 (`commit`, `push`, `open_pr`, `report_to_github`) must be explicitly included. Environment
@@ -103,7 +105,7 @@ Example shape (replace the placeholder values with real verified digests and loc
     "block_on_unknown_cost": true,
     "estimated_cost_stop_usd": 5.0
   },
-  "expires_at": "2099-01-01T00:00:00+09:00",
+  "expires_at": "<generate a fresh timezone-aware timestamp about four hours from now>",
   "risk_notice": "Claude host process has CLI authentication and unrestricted network."
 }
 ```
@@ -121,6 +123,9 @@ career-radar-implementer workspace-check \
 career-radar-implementer dry-run /path/to/task-plan.json
 career-radar-implementer task-inspect /path/to/task-plan.json \\
   --task-store "$HOME/.career-radar"
+career-radar-implementer approve-intent /path/to/task-plan.json \
+  --store-dir "$HOME/.career-radar/implementer" \
+  --task-store "$HOME/.career-radar"
 ```
 
 `task-inspect` is read-only. It loads the specified Task Record through PR-B's Task Store,
@@ -133,8 +138,11 @@ approval or scope changes. It can identify a later v2 budget/journal sidecar, bu
 a permission token and the existing CLI does not automatically start execution from it.
 
 Workspace validation is read-only: it checks the resolved Git root, origin repository, current
-branch, exact HEAD/base SHA and clean worktree. Approval intent creation runs the same validation
-again immediately before prompting.
+branch, exact HEAD/base SHA and clean worktree. Approval intent creation validates the Workspace and Task Record before the prompt, then rechecks
+both after the user confirms. It aborts without consuming the nonce if the branch/HEAD/worktree or
+Task Record status, approval epoch, approval digest, or derived execution key changed during the
+prompt. New intent records persist that Task Record snapshot for later stale-state detection;
+legacy local audit records remain readable. This still does not grant execution permission.
 
 ## Local TTY approval intent
 

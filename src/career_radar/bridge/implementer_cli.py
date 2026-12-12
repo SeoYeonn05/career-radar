@@ -1,7 +1,8 @@
 """Safe inspection CLI for the Issue #15 local implementer.
 
 Planning and read-only validation are available. Actual execution remains fail-closed until
-PR-B integration, signer custody, container isolation, and separate first activation approval.
+Task Record v2 lifecycle, action-specific eligibility, signer custody, container isolation,
+and separate first activation approval.
 """
 from __future__ import annotations
 
@@ -85,6 +86,8 @@ def load_plan(path: Path) -> TaskPlanDocument:
         if not {"implement", "run_tests"}.issubset(scope.allowed_actions):
             raise CliError("task approval must bind both implement and run_tests actions")
         limits = LimitsV2(**data["limits"])
+        if scope.limits_digest != limits.digest():
+            raise CliError("scope.limits_digest does not match the canonical LimitsV2 policy digest")
         expiry = datetime.fromisoformat(data["expires_at"])
     except (TypeError, ValueError) as exc:
         raise CliError("plan scope, limits, or expiry is invalid") from exc
@@ -112,6 +115,7 @@ def _plan_summary(plan: TaskPlanDocument) -> dict:
         "mount_policy": list(plan.scope.mount_policy),
         "allowed_env_names": list(plan.scope.allowed_env_names),
         "allowed_actions": list(plan.scope.allowed_actions),
+        "limits_digest": plan.limits.digest(),
         "limits": {
             "max_calls_total": plan.limits.max_calls_total,
             "design_review_rounds": plan.limits.max_design_review_rounds,
@@ -125,6 +129,44 @@ def _plan_summary(plan: TaskPlanDocument) -> dict:
         "expires_at": plan.expires_at.isoformat(),
         "risk_notice": plan.risk_notice,
     }
+
+
+def _task_binding(plan: TaskPlanDocument, store_dir: Path):
+    """Read the current authoritative PR-B Task Record binding."""
+    return inspect_task_execution_binding(
+        TaskStore(store_dir),
+        record_id=plan.scope.task_record_id,
+        scope=plan.scope,
+        now=datetime.now().astimezone(),
+    )
+
+
+def _require_open_approval(binding) -> None:
+    if (
+        binding.task_status != "approved"
+        or binding.approval_epoch != "open"
+        or binding.approval_digest is None
+        or binding.implementation_denial is not None
+    ):
+        reason = binding.implementation_denial or "approval_epoch_not_open"
+        raise CliError(f"Task Record approval is not currently eligible: {reason}")
+
+
+def _task_binding_identity(binding) -> tuple:
+    return (
+        binding.repository.casefold(),
+        binding.task_record_id,
+        binding.issue,
+        binding.task_status,
+        binding.approval_epoch,
+        binding.approval_digest,
+        binding.scope_digest,
+        binding.execution_key,
+    )
+
+
+def _workspace_identity(report) -> tuple:
+    return (str(report.root), report.repository.casefold(), report.branch, report.head_sha)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -152,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve = sub.add_parser("approve-intent", help="record a local TTY approval intent (does not enable execution)")
     approve.add_argument("plan", type=Path)
     approve.add_argument("--store-dir", type=Path, required=True)
+    approve.add_argument("--task-store", type=Path, required=True)
     reconcile = sub.add_parser("reconcile-unknown", help="mark an orphaned call cost unknown; blocks further Claude calls")
     reconcile.add_argument("task_id")
     reconcile.add_argument("call_id")
@@ -239,11 +282,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "approve-intent":
             plan = load_plan(args.plan)
             now = datetime.now().astimezone()
-            workspace_report = verify_workspace(
-                WorkspaceSpec(Path(plan.scope.workspace), plan.scope.repository, plan.scope.branch, plan.scope.base_sha)
+            if now >= plan.expires_at:
+                raise CliError("plan approval window has expired")
+
+            pre_binding = _task_binding(plan, args.task_store)
+            _require_open_approval(pre_binding)
+            workspace_spec = WorkspaceSpec(
+                Path(plan.scope.workspace), plan.scope.repository, plan.scope.branch, plan.scope.base_sha
             )
-            if not workspace_report.clean:
+            pre_workspace = verify_workspace(workspace_spec)
+            if not pre_workspace.clean:
                 raise CliError("approved workspace is not clean")
+
             approval_plan = ApprovalPlan(
                 task_id=plan.task_id, task_record_id=plan.scope.task_record_id,
                 title=plan.title, repository=plan.scope.repository,
@@ -263,11 +313,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"${plan.limits.max_call_budget_usd:g}/call",
                     f"${plan.limits.estimated_cost_stop_usd:g} estimated-cost stop",
                 ),
+                approval_epoch=pre_binding.approval_epoch,
+                approval_digest=pre_binding.approval_digest,
             )
             intent = request_local_approval(approval_plan, stdin=sys.stdin, stdout=sys.stdout, now=now)
             if intent is None:
                 print("approval cancelled")
                 return 1
+
+            # The user may leave the prompt open while the Workspace or Task Record changes.
+            after_prompt = datetime.now().astimezone()
+            if after_prompt >= plan.expires_at:
+                raise CliError("plan approval window expired during the TTY prompt")
+            post_workspace = verify_workspace(workspace_spec)
+            if not post_workspace.clean or _workspace_identity(post_workspace) != _workspace_identity(pre_workspace):
+                raise CliError("Workspace changed during TTY approval; no intent was recorded")
+            post_binding = _task_binding(plan, args.task_store)
+            _require_open_approval(post_binding)
+            if _task_binding_identity(post_binding) != _task_binding_identity(pre_binding):
+                raise CliError("Task Record approval changed during TTY approval; no intent was recorded")
+
             execution_id = secrets.token_urlsafe(24)
             NonceLedger(args.store_dir / "nonce-ledger.jsonl").consume(
                 NonceEntry(intent.nonce, intent.task_id, intent.scope_digest, execution_id)
@@ -280,12 +345,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 intent.approved_at,
                 intent.expires_at,
                 approval_plan.actions,
+                task_record_id=pre_binding.task_record_id,
+                approval_epoch=pre_binding.approval_epoch,
+                approval_digest=pre_binding.approval_digest,
+                execution_key=pre_binding.execution_key,
             )
             saved = ApprovalIntentStore(args.store_dir / "approval-intents").save_once(record)
             print(json.dumps({
                 "approval_intent_recorded": True,
                 "execution_permitted": False,
                 "signer_status": "pending_spike_3",
+                "task_record_id": pre_binding.task_record_id,
+                "approval_epoch": pre_binding.approval_epoch,
+                "approval_digest": pre_binding.approval_digest,
                 "task_id": intent.task_id,
                 "execution_id": execution_id,
                 "record": str(saved),
@@ -317,7 +389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "execute":
             raise CliError(
-                "execution is disabled until PR-B integration, signer/runtime verification, host-risk acceptance, "
+                "execution is disabled until Task Record v2 lifecycle and action-specific eligibility, signer/runtime verification, host-risk acceptance, "
                 "and first write-mode activation"
             )
     except (

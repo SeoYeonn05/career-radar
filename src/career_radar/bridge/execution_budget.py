@@ -5,6 +5,8 @@ reservations atomically before starting external work. Dollar values are estimat
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -120,6 +122,28 @@ class LimitsV2:
         _cost(self.estimated_cost_stop_usd, "estimated_cost_stop_usd", positive=True)
         if self.estimated_cost_stop_usd > DEFAULT_ESTIMATED_COST_STOP_USD:
             raise ValueError("estimated_cost_stop_usd exceeds the accepted stop threshold")
+
+    def payload(self) -> dict:
+        """Return the complete effective policy in a stable, JSON-safe shape."""
+        return {
+            "schema": 2,
+            "max_calls_total": self.max_calls_total,
+            "max_calls_per_kind": dict(sorted(self.max_calls_per_kind.items())),
+            "max_design_review_rounds": self.max_design_review_rounds,
+            "max_implementation_review_rounds": self.max_implementation_review_rounds,
+            "max_repair_attempts": self.max_repair_attempts,
+            "max_elapsed_seconds": self.max_elapsed_seconds,
+            "max_call_budget_usd": float(self.max_call_budget_usd),
+            "block_on_unknown_cost": self.block_on_unknown_cost,
+            "estimated_cost_stop_usd": float(self.estimated_cost_stop_usd),
+        }
+
+    def digest(self) -> str:
+        """SHA-256 of the canonical effective policy, including all defaulted values."""
+        encoded = json.dumps(
+            self.payload(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("ascii")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True)

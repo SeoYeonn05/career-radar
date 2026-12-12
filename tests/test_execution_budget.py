@@ -25,6 +25,16 @@ def usage(policy=None, **overrides):
     return UsageV2(**values)
 
 
+def test_limits_digest_is_canonical_and_covers_all_effective_fields():
+    first = limits(max_call_budget_usd=1)
+    same = limits(max_call_budget_usd=1.0)
+    changed = limits(max_call_budget_usd=0.9)
+    assert first.digest() == same.digest()
+    assert len(first.digest()) == 64
+    assert first.digest() != changed.digest()
+    assert first.payload()["schema"] == 2
+
+
 def test_policy_defaults_and_immutable_mapping():
     source = {"design": 2}
     policy = limits(max_calls_per_kind=source)

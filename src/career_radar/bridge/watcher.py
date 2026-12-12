@@ -66,7 +66,7 @@ class Services:
     post: Callable[[int, str], str]
     save: Callable[[RepoState], None]
     now: Callable[[], datetime]
-    fetch_pr_context: Callable[[int], str] | None = None
+    fetch_pr_context: Callable[..., str] | None = None
 
 
 def build_services(repo: str, state_path: Path) -> Services:
@@ -225,6 +225,31 @@ def process_one(state: RepoState, svc: Services) -> None:
             except adapters.AdapterError as exc:
                 logger.error("Cannot fetch PR review context for #%d; request stays pending: %s", req.issue, exc)
                 return
+        else:
+            try:
+                review_target = logic.parse_pr_review_target(target.body, expected_repo=svc.repo)
+            except ValueError as exc:
+                logger.error("Invalid pinned PR target in request %d; request stays pending: %s", rid, exc)
+                return
+            if review_target is not None:
+                if svc.fetch_pr_context is None:
+                    logger.error(
+                        "Cannot fetch linked PR #%d for Issue #%d: no PR-context adapter is configured; request stays pending",
+                        review_target.number, req.issue,
+                    )
+                    return
+                try:
+                    pr_context = svc.fetch_pr_context(
+                        review_target.number,
+                        expected_head_sha=review_target.expected_head_sha,
+                        expected_base_sha=review_target.expected_base_sha,
+                    )
+                except adapters.AdapterError as exc:
+                    logger.error(
+                        "Cannot fetch pinned PR #%d context for Issue #%d; request stays pending: %s",
+                        review_target.number, req.issue, exc,
+                    )
+                    return
         blocker = _reserve_attempt(state, svc, req.issue)
         if blocker == "daily":
             logger.warning("Daily limit (%d) reached; requests stay pending", MAX_DAILY_ATTEMPTS)

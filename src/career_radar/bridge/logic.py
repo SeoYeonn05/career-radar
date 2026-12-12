@@ -21,6 +21,16 @@ _REPLY_LINE_RE = re.compile(r"<!-- cr-bridge:reply-to=([0-9]+) -->")
 MAX_REPLY_CHARS = 60_000
 MAX_CONTEXT_COMMENTS = 5
 MAX_CONTEXT_CHARS = 2_000
+_PR_TARGET_OPEN = "<!-- cr-pr-review-target:v1 -->"
+_PR_TARGET_CLOSE = "<!-- /cr-pr-review-target -->"
+_PR_TARGET_BLOCK_RE = re.compile(
+    r"(?m)^<!-- cr-pr-review-target:v1 -->[ \t]*\n"
+    r"repo: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\n"
+    r"number: ([1-9][0-9]{0,14})\n"
+    r"head_sha: ([0-9a-f]{40})\n"
+    r"base_sha: ([0-9a-f]{40})\n"
+    r"<!-- /cr-pr-review-target -->[ \t]*$"
+)
 
 _SECRET_PATTERNS = (
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
@@ -47,6 +57,14 @@ Rules:
 - Answer in Korean with these sections: 검토 요약 / 동의하는 부분 / 반대하는 부분 /
   근거 및 기술적 위험 / 추천안 / 사용자 결정 필요 여부와 질문.
 - Output only the answer text."""
+
+
+@dataclass(frozen=True)
+class PRReviewTarget:
+    repo: str
+    number: int
+    expected_head_sha: str
+    expected_base_sha: str
 
 
 @dataclass(frozen=True)
@@ -90,6 +108,28 @@ def is_request(comment: Comment) -> bool:
 
 def is_claude_reply(comment: Comment) -> bool:
     return is_trusted(comment) and first_line(comment.body) == CLAUDE_MARKER
+
+
+def parse_pr_review_target(body: str, *, expected_repo: str) -> PRReviewTarget | None:
+    """Parse one explicit, revision-pinned PR target block from an Issue review request.
+
+    Plain mentions such as "PR #22" are deliberately ignored. A partial, duplicated, malformed,
+    or cross-repository target block is an error and must fail closed.
+    """
+    normalized = normalize_body(body)
+    has_open = _PR_TARGET_OPEN in normalized
+    has_close = _PR_TARGET_CLOSE in normalized
+    if not has_open and not has_close:
+        return None
+    if normalized.count(_PR_TARGET_OPEN) != 1 or normalized.count(_PR_TARGET_CLOSE) != 1:
+        raise ValueError("PR review target block must appear exactly once with both boundary markers")
+    match = _PR_TARGET_BLOCK_RE.search(normalized)
+    if match is None:
+        raise ValueError("PR review target block is malformed; expected repo, number, head_sha and base_sha")
+    repo, number, head_sha, base_sha = match.groups()
+    if repo.casefold() != expected_repo.casefold():
+        raise ValueError("PR review target repository differs from the watched repository")
+    return PRReviewTarget(repo, int(number), head_sha, base_sha)
 
 
 def answered_requests(comments: Iterable[Comment]) -> set[tuple[int, int]]:

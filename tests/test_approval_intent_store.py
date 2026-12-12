@@ -85,6 +85,28 @@ def test_incomplete_tail_fails_closed(tmp_path):
         store.records("15-1")
 
 
+def test_task_record_binding_is_persisted_and_legacy_records_remain_readable(tmp_path):
+    store = ApprovalIntentStore(tmp_path / "private")
+    bound = record(task_record_id=123, approval_epoch="open",
+                   approval_digest="sha256:" + "b" * 64,
+                   execution_key="cr-exec-v2-" + "c" * 64)
+    path = store.save_once(bound)
+    assert store.load("15-1") == bound
+    legacy_data = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    for key in ("task_record_id", "approval_epoch", "approval_digest", "execution_key"):
+        legacy_data.pop(key)
+    path.write_text(json.dumps(legacy_data) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    legacy = store.load("15-1")
+    assert legacy.task_record_id is None
+    assert legacy.approval_digest is None
+
+
+def test_incomplete_task_record_binding_is_rejected():
+    with pytest.raises(ValueError, match="Task Record binding"):
+        record(task_record_id=123)
+
+
 def test_signer_cannot_be_marked_ready_by_local_intent(tmp_path):
     with pytest.raises(ValueError):
         record(signer_status="signed", execution_permitted=True)
