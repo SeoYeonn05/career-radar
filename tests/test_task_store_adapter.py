@@ -16,8 +16,8 @@ NOW = datetime(2026, 12, 12, 4, 0, tzinfo=UTC)
 REPO = "SeoYeonn05/career-radar"
 TASK_ID = 1500000000001
 ISSUE_ID = 15
-DESIGN = "sha256:" + "a" * 64
-CONFIG = "sha256:" + "b" * 64
+DESIGN = "a" * 64
+CONFIG = "b" * 64
 DIGEST = "c" * 64
 
 
@@ -79,8 +79,8 @@ def approved_store(tmp_path):
         record = transition(record, TaskStatus.AWAITING_USER, now=moment, actor="local")
         approval = new_approval(
             now=moment,
-            design_digest=DESIGN,
-            config_digest=CONFIG,
+            design_digest="sha256:" + DESIGN,
+            config_digest="sha256:" + CONFIG,
             limits=limits,
             allow=("src/**", "tests/**"),
             protected=(".env",),
@@ -116,7 +116,7 @@ def test_design_or_config_change_is_denied_and_changes_execution_key(tmp_path):
     changed = inspect_task_execution_binding(
         store,
         record_id=TASK_ID,
-        scope=scope(design_digest="sha256:" + "f" * 64),
+        scope=scope(design_digest="f" * 64),
         now=now,
     )
 
