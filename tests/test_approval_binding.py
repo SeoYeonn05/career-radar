@@ -11,7 +11,7 @@ S = "b" * 64
 
 def scope(**changes):
     values = dict(
-        task_id="15-1", repository="SeoYeonn05/career-radar", workspace="/tmp/career-radar/task-15-1",
+        task_id="15-1", task_record_id=123, repository="SeoYeonn05/career-radar", workspace="/tmp/career-radar/task-15-1",
         branch="cr/task-15-1", base_branch="main", base_sha="c" * 40,
         design_digest=D, config_digest=S, allow=("tests/**", "src/**"), protected=(".env",),
         test_commands=(("python", "-m", "pytest", "-q"),), container_image_digest="sha256:" + D,
