@@ -37,6 +37,7 @@ def test_receipt_is_bound_to_scope_and_task():
     receipt = issue_receipt(current, "nonce-example", NOW, NOW + timedelta(hours=4))
     assert verify_receipt(receipt, current, NOW) is ApprovalVerdict.VALID
     assert verify_receipt(receipt, scope(task_id="other"), NOW) is ApprovalVerdict.MISMATCH
+    assert verify_receipt(receipt, scope(task_record_id=124), NOW) is ApprovalVerdict.STALE
     assert verify_receipt(receipt, scope(base_sha="f" * 40), NOW) is ApprovalVerdict.STALE
 
 
