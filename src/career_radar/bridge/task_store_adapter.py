@@ -103,8 +103,8 @@ def inspect_task_execution_binding(
             record,
             action="implement",
             now=now,
-            design_digest=scope.design_digest,
-            config_digest=scope.config_digest,
+            design_digest=f"sha256:{scope.design_digest}",
+            config_digest=f"sha256:{scope.config_digest}",
             allow=scope.allow,
             protected=scope.protected,
         )
