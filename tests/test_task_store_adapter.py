@@ -42,6 +42,7 @@ def legacy_limits():
 def scope(**changes):
     values = {
         "task_id": "15-1",
+        "task_record_id": TASK_ID,
         "repository": REPO,
         "workspace": "/tmp/career-radar-task",
         "branch": "cr/task-15-1",
