@@ -25,6 +25,8 @@ from career_radar.bridge.execution_store import ExecutionStoreError, TaskExecuti
 from career_radar.bridge.local_approval import ApprovalPlan, ApprovalPromptError, request_local_approval
 from career_radar.bridge.nonce_ledger import NonceEntry, NonceLedger, NonceLedgerError
 from career_radar.bridge.workspace import WorkspaceError, WorkspaceSpec, verify_workspace
+from career_radar.bridge.task_store import TaskStore
+from career_radar.bridge.task_store_adapter import inspect_task_execution_binding
 
 
 class CliError(RuntimeError):
@@ -143,6 +145,11 @@ def build_parser() -> argparse.ArgumentParser:
     workspace.add_argument("--repository", required=True)
     workspace.add_argument("--branch", required=True)
     workspace.add_argument("--base-sha", required=True)
+
+    task_inspect = sub.add_parser("task-inspect", help="read-only inspection of the PR-B Task Store execution gate")
+    task_inspect.add_argument("plan", type=Path)
+    task_inspect.add_argument("--task-store", type=Path, required=True)
+    task_inspect.add_argument("--task-record-id", type=int, required=True)
     approve = sub.add_parser("approve-intent", help="record a local TTY approval intent (does not enable execution)")
     approve.add_argument("plan", type=Path)
     approve.add_argument("--store-dir", type=Path, required=True)
@@ -202,6 +209,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "branch": report.branch,
                 "head_sha": report.head_sha,
                 "clean": report.clean,
+            }, indent=2))
+            return 0
+        if args.command == "task-inspect":
+            plan = load_plan(args.plan)
+            binding = inspect_task_execution_binding(
+                TaskStore(args.task_store),
+                record_id=args.task_record_id,
+                scope=plan.scope,
+                now=datetime.now().astimezone(),
+            )
+            print(json.dumps({
+                "task_record": {
+                    "repository": binding.repository,
+                    "task_record_id": binding.task_record_id,
+                    "issue": binding.issue,
+                    "status": binding.task_status,
+                    "approval_epoch": binding.approval_epoch,
+                    "approval_digest": binding.approval_digest,
+                    "schema_version": binding.schema_version,
+                },
+                "execution_key": binding.execution_key,
+                "scope_digest": binding.scope_digest,
+                "implementation_denial": binding.implementation_denial,
+                "additional_actions_not_authorized_by_pr_b": list(binding.additional_actions),
+                "execution_permitted": binding.execution_permitted,
+                "blockers": list(binding.blockers),
             }, indent=2))
             return 0
         if args.command == "approve-intent":
