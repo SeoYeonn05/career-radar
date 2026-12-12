@@ -144,6 +144,14 @@ def test_unapproved_legacy_task_fails_closed(tmp_path):
     assert result.execution_permitted is False
 
 
+def test_different_task_record_id_cannot_be_substituted(tmp_path):
+    store = approved_store(tmp_path)
+    with pytest.raises(TaskBindingError, match="differs from"):
+        inspect_task_execution_binding(
+            store, record_id=TASK_ID + 1, scope=scope(), now=NOW + timedelta(minutes=1)
+        )
+
+
 def test_missing_task_and_invalid_record_id_are_rejected(tmp_path):
     store = TaskStore(tmp_path / "task-store")
     with pytest.raises(TaskBindingError, match="record_id"):
