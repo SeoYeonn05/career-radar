@@ -7,7 +7,7 @@ class TTY(StringIO):
     def isatty(self): return True
 def plan():
     return ApprovalPlan(
-        "15-1","Implement budget model","SeoYeonn05/career-radar","cr/15-1","a"*40,"b"*64,
+        "15-1",123,"Implement budget model","SeoYeonn05/career-radar","cr/15-1","a"*40,"b"*64,
         NOW+timedelta(hours=4),("implement","run_tests","commit","push","open_pr"),
         "Claude runs on host; tool restrictions are not OS isolation.","c"*64,("src/**","tests/**"),
         (".env","secrets/**"),(("python","-m","pytest","-q"),),"sha256:"+"d"*64,
@@ -19,7 +19,7 @@ def test_approval_requires_tty_exact_phrase_and_displays_entire_scope():
         request_local_approval(plan(),stdin=StringIO("APPROVE 15-1\n"),stdout=out,now=NOW)
     assert request_local_approval(plan(),stdin=TTY("wrong\n"),stdout=out,now=NOW) is None
     rendered=out.getvalue()
-    for key in ("Design digest","Allowed paths","Protected paths","Test commands","Container image","Test network","Claude network","Mount policy","Allowed environment names","Limits"):
+    for key in ("Task Record ID","Design digest","Allowed paths","Protected paths","Test commands","Container image","Test network","Claude network","Mount policy","Allowed environment names","Limits"):
         assert key in rendered
     got=request_local_approval(plan(),stdin=TTY("APPROVE 15-1\n"),stdout=TTY(),now=NOW,nonce_factory=lambda:"n"*32)
     assert got.task_id=="15-1" and got.scope_digest=="b"*64 and len(got.nonce)==32
