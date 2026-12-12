@@ -1,15 +1,23 @@
 # Issue #15 local implementer foundations
 
-This document describes the independent foundations in PR #22. It does not claim that the full
-Task Record v2 executor is enabled. PR-B / Issue #18 must be merged and its API integrated before
-the final execution flow can be enabled.
+This document describes the Issue #15 implementer foundations and their current integration with
+the merged PR-B / Issue #18 Task Store. It does not claim that the full Task Record v2 executor is
+enabled. The current adapter reads and verifies PR-B records, checks PR-B's implementation
+eligibility API, and binds v2 sidecar identifiers to the approval digest and epoch without granting
+execution permission.
 
 ## Safety and merge gates
 
-- This PR is a Draft PR and must not be merged until Issue #18 / PR-B has been reviewed,
-  verified, and merged first.
-- The current implementation has no Task Record v2 adapter to PR-B. Approval intents and budget
-  records are separate local stores until that integration is implemented.
+- Issue #18 / PR-B is merged. The Issue #15 adapter now reads the actual Task Store and checks
+  Task Record integrity, approval digest, approval epoch, state, TTL, design/config digests, and
+  allow/protected path snapshots.
+- PR-B currently stores Task Record schema v1. The adapter treats those records as read-only:
+  it does not migrate or rewrite them and never promotes an old record into an executable state.
+- The v1 record's single review-round counter cannot represent the three independent v2 counters.
+  A schema-v2 Task Record format and migration/re-approval path remain a merge blocker for the
+  full autonomous executor.
+- PR-B authorizes only the initial `implement` eligibility check. Other actions shown in the
+  execution scope (tests, commit, push, Draft PR) remain explicitly un-authorized by that API.
 - `career-radar-implementer execute` is intentionally disabled.
 - Local TTY approval records are audit intents only. They are not cryptographic signatures and
   always serialize `execution_permitted: false`.
@@ -94,7 +102,7 @@ Example shape (replace the placeholder values with real verified digests and loc
     "block_on_unknown_cost": true,
     "estimated_cost_stop_usd": 5.0
   },
-  "expires_at": "2026-12-12T04:00:00+09:00",
+  "expires_at": "2099-01-01T00:00:00+09:00",
   "risk_notice": "Claude host process has CLI authentication and unrestricted network."
 }
 ```
@@ -110,7 +118,16 @@ career-radar-implementer workspace-check \
   --branch "cr/15-example" \
   --base-sha "<full-git-sha>"
 career-radar-implementer dry-run /path/to/task-plan.json
+career-radar-implementer task-inspect /path/to/task-plan.json \\
+  --task-store "$HOME/.career-radar" --task-record-id 123456789
 ```
+
+`task-inspect` is read-only. It loads the specified Task Record through PR-B's Task Store,
+checks the current `implement` eligibility verdict, and prints an execution key derived from
+the repository, Task Record ID, issue, approval digest, approval epoch and v2 scope digest. That
+key is stable across status transitions within the same approval epoch and changes when the
+approval or scope changes. It can identify a later v2 budget/journal sidecar, but it is not itself
+a permission token and the existing CLI does not automatically start execution from it.
 
 Workspace validation is read-only: it checks the resolved Git root, origin repository, current
 branch, exact HEAD/base SHA and clean worktree. Approval intent creation runs the same validation
@@ -186,15 +203,29 @@ The Git helper functions require a Task-bound action policy and exact Workspace 
 These are orchestrator helpers, not public autonomous entry points. No CLI code currently wires
 them into a running Task Record v2 state machine.
 
-## Deferred integration
+## Remaining integration and activation gates
 
-After PR-B merges:
-1. Add the Task Record v2 adapter and v1 read-only compatibility.
-2. Re-validate approval against PR-B's actual state/epoch execution API.
-3. Connect journal execution IDs and budget snapshots to the PR-B task store.
-4. Verify signer custody with Spike-3 and container isolation with Spike-1.
-5. Add end-to-end integration tests.
-6. Separately request first write-mode activation and explicit host-risk acceptance.
+The PR-B read-only integration is in place, but it is not the final Task Record v2 lifecycle:
 
-Until those items are complete, this PR is a tested foundation and CLI for inspection, workspace
-verification, approval-intent capture, and recovery accounting, not an enabled autonomous writer.
+1. Introduce a Task Record schema-v2 document with separate design-review, implementation-review
+   and repair counters. Keep schema-v1 records readable for inspection only; never infer or
+   auto-promote v1 usage into v2 counters.
+2. Add explicit create/re-approve flows for v2 tasks. Each new approval must bind the exact
+   design/config/scope/policy, base SHA, expiry, nonce and Task Record approval epoch. No reused
+   approval digest or nonce.
+3. Connect every reserved/completed v2 Claude call and execution journal event to the
+   approval-epoch-scoped execution key produced by `task-inspect`. Re-read the Task Store and
+   revalidate state/epoch/eligibility before every action.
+4. Add action-specific eligibility for tests, commit, push and Draft PR. A scope allow-list alone
+   is not authorization; PR-B's current API deliberately returns
+   `SEPARATE_APPROVAL_REQUIRED` for those actions.
+5. Add end-to-end tests for v1 read-only compatibility, v2 task creation/re-approval, stale
+   approval, epoch closure/reopening, changed base SHA/scope, unknown-cost interruption, and
+   replayed nonce.
+6. Verify signing-key custody with Spike-3 and macOS container isolation with Spike-1.
+7. Separately request first write-mode activation and explicit host-risk acceptance before
+   enabling Claude host writes. The container runner remains disabled until its macOS spike passes.
+
+Until these items are complete, `execute`, Claude host writes and container test execution remain
+disabled. The current CLI supports safe inspection, Workspace verification, non-executable local
+approval-intent capture, budget accounting and crash reconciliation only.
