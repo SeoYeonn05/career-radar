@@ -96,6 +96,22 @@ def test_issue_hub_fetches_the_pinned_pr_snapshot_and_replies_to_the_issue():
     assert state.requests[501].status == "handled"
 
 
+def test_build_services_forwards_revision_pins_to_adapter(monkeypatch, tmp_path):
+    captured = []
+
+    def fake_fetch(repo, number, **kwargs):
+        captured.append((repo, number, kwargs))
+        return "pinned context"
+
+    monkeypatch.setattr(adapters, "fetch_pr_review_context", fake_fetch)
+    services = watcher.build_services(REPO, tmp_path / "state.json")
+
+    result = services.fetch_pr_context(22, expected_head_sha=HEAD, expected_base_sha=BASE)
+
+    assert result == "pinned context"
+    assert captured == [(REPO, 22, {"expected_head_sha": HEAD, "expected_base_sha": BASE})]
+
+
 def test_adapter_rejects_changed_head_before_fetching_diff(monkeypatch):
     metadata = {
         "number": 22,

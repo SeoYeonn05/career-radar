@@ -79,7 +79,7 @@ def build_services(repo: str, state_path: Path) -> Services:
         post=lambda issue, body: adapters.post_comment(repo, issue, body),
         save=lambda state: save_repo_state(state_path, repo, state),
         now=lambda: datetime.now(UTC),
-        fetch_pr_context=lambda pr: adapters.fetch_pr_review_context(repo, pr),
+        fetch_pr_context=lambda pr, **kwargs: adapters.fetch_pr_review_context(repo, pr, **kwargs),
     )
 
 
