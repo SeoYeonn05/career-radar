@@ -47,7 +47,7 @@ A Task Plan is a UTF-8 JSON file. It must contain exactly these top-level keys:
 - `expires_at` (timezone-aware ISO 8601, recommended four-hour TTL)
 - `risk_notice`
 
-The `scope` object is bound to the exact task, `owner/repo`, absolute Workspace, feature branch,
+The `scope` object is bound to the exact local task ID and numeric PR-B `task_record_id`, `owner/repo`, absolute Workspace, feature branch,
 base branch and full base SHA, design/config digests, allow/protected paths, test argv, pinned
 container image digest, test network policy (`none`), Claude network policy
 (`host_unrestricted`), mount policy, allowed environment-variable **names**, allowed actions,
@@ -65,6 +65,7 @@ Example shape (replace the placeholder values with real verified digests and loc
   "title": "Implement one approved task",
   "scope": {
     "task_id": "15-example",
+    "task_record_id": 123456789,
     "repository": "SeoYeonn05/career-radar",
     "workspace": "/absolute/path/to/task-worktree",
     "branch": "cr/15-example",
@@ -119,12 +120,14 @@ career-radar-implementer workspace-check \
   --base-sha "<full-git-sha>"
 career-radar-implementer dry-run /path/to/task-plan.json
 career-radar-implementer task-inspect /path/to/task-plan.json \\
-  --task-store "$HOME/.career-radar" --task-record-id 123456789
+  --task-store "$HOME/.career-radar"
 ```
 
 `task-inspect` is read-only. It loads the specified Task Record through PR-B's Task Store,
 checks the current `implement` eligibility verdict, and prints an execution key derived from
-the repository, Task Record ID, issue, approval digest, approval epoch and v2 scope digest. That
+the repository, Task Record ID, issue, approval digest, approval epoch and v2 scope digest. The
+numeric Task Record ID is part of the approved scope digest and is shown in the local TTY prompt;
+the CLI does not accept an independent replacement ID. That
 key is stable across status transitions within the same approval epoch and changes when the
 approval or scope changes. It can identify a later v2 budget/journal sidecar, but it is not itself
 a permission token and the existing CLI does not automatically start execution from it.
