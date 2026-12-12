@@ -134,17 +134,85 @@ def test_needs_attention_requires_a_reason_and_other_states_forbid_one() -> None
         check_transition(S.DESIGN_PENDING, S.CANCELLED, AttentionReason.BUDGET_EXHAUSTED)
 
 
-@pytest.mark.parametrize("dst", [S.DESIGN_PENDING, S.AWAITING_USER, S.MANUAL_TEST_REQUIRED,
-                                 S.READY_FOR_PR, S.CANCELLED, S.SUPERSEDED, S.EXPIRED])
-def test_needs_attention_can_only_re_enter_safe_states(dst: TaskStatus) -> None:
-    check_transition(S.NEEDS_ATTENTION, dst)
+_NO_DESIGN = {S.DESIGN_PENDING, S.CANCELLED, S.SUPERSEDED, S.EXPIRED}
+# design v1.1 section 3: exits by the state the task was in when it entered needs_attention
+ORIGIN_EXITS: dict[TaskStatus, set[TaskStatus]] = {
+    S.REQUESTED: _NO_DESIGN,
+    S.DESIGN_PENDING: _NO_DESIGN,
+    S.DESIGN_SUBMITTED: _NO_DESIGN | {S.AWAITING_USER},
+    S.REVIEW_PENDING: _NO_DESIGN | {S.AWAITING_USER},
+    S.REVISION_SUBMITTED: _NO_DESIGN | {S.AWAITING_USER},
+    S.AWAITING_USER: {S.DESIGN_PENDING, S.AWAITING_USER, S.CANCELLED, S.SUPERSEDED, S.EXPIRED},
+    S.APPROVED: {S.AWAITING_USER, S.CANCELLED, S.EXPIRED},
+    S.IMPLEMENTING: {S.AWAITING_USER, S.CANCELLED},
+    S.MANUAL_TEST_REQUIRED: {S.MANUAL_TEST_REQUIRED, S.AWAITING_USER, S.CANCELLED, S.EXPIRED},
+    S.READY_FOR_PR: {S.READY_FOR_PR, S.AWAITING_USER, S.CANCELLED, S.EXPIRED},
+    S.PR_OPEN: {S.AWAITING_USER, S.CANCELLED},
+    S.FINAL_REVIEW: {S.AWAITING_USER, S.CANCELLED},
+}
 
 
-@pytest.mark.parametrize("dst", [S.APPROVED, S.IMPLEMENTING, S.PR_OPEN, S.FINAL_REVIEW, S.DONE,
-                                 S.REJECTED, S.REQUESTED, S.NEEDS_ATTENTION])
-def test_needs_attention_never_resumes_implementation_or_publication(dst: TaskStatus) -> None:
+@pytest.mark.parametrize(
+    ("origin", "dst"), [(o, d) for o, exits in ORIGIN_EXITS.items() for d in sorted(exits)]
+)
+def test_needs_attention_exits_follow_the_origin_table(origin: TaskStatus, dst: TaskStatus) -> None:
+    check_transition(S.NEEDS_ATTENTION, dst, None, origin)
+
+
+@pytest.mark.parametrize(
+    ("origin", "dst"),
+    [(o, d) for o, exits in ORIGIN_EXITS.items() for d in S if d not in exits],
+)
+def test_needs_attention_refuses_every_exit_outside_the_origin_table(
+    origin: TaskStatus, dst: TaskStatus
+) -> None:
     reason = REASON if dst is S.NEEDS_ATTENTION else None
-    assert not can_transition(S.NEEDS_ATTENTION, dst, reason)
+    assert not can_transition(S.NEEDS_ATTENTION, dst, reason, origin)
+
+
+@pytest.mark.parametrize("origin", list(ORIGIN_EXITS))
+def test_nothing_returns_to_approved_from_needs_attention(origin: TaskStatus) -> None:
+    assert not can_transition(S.NEEDS_ATTENTION, S.APPROVED, None, origin)
+
+
+def test_origins_without_a_design_never_skip_to_awaiting_user() -> None:
+    for origin in (S.REQUESTED, S.DESIGN_PENDING):
+        assert not can_transition(S.NEEDS_ATTENTION, S.AWAITING_USER, None, origin)
+    assert can_transition(S.NEEDS_ATTENTION, S.DESIGN_PENDING, None, S.AWAITING_USER)
+
+
+@pytest.mark.parametrize("origin", [S.DESIGN_SUBMITTED, S.REVIEW_PENDING, S.REVISION_SUBMITTED])
+def test_origins_with_a_submitted_design_may_return_to_the_user_but_never_to_the_review_steps(
+    origin: TaskStatus,
+) -> None:
+    for dst in (S.DESIGN_PENDING, S.AWAITING_USER, S.CANCELLED, S.SUPERSEDED, S.EXPIRED):
+        check_transition(S.NEEDS_ATTENTION, dst, None, origin)
+    for dst in (S.DESIGN_SUBMITTED, S.REVIEW_PENDING, S.REVISION_SUBMITTED, S.APPROVED, S.REQUESTED):
+        assert not can_transition(S.NEEDS_ATTENTION, dst, None, origin)
+
+
+def test_late_origins_cannot_return_to_ready_for_pr_or_expire() -> None:
+    for origin in (S.PR_OPEN, S.FINAL_REVIEW):
+        assert not can_transition(S.NEEDS_ATTENTION, S.READY_FOR_PR, None, origin)
+    for origin in (S.IMPLEMENTING, S.PR_OPEN, S.FINAL_REVIEW):
+        assert not can_transition(S.NEEDS_ATTENTION, S.EXPIRED, None, origin)
+    assert not can_transition(S.NEEDS_ATTENTION, S.READY_FOR_PR, None, S.MANUAL_TEST_REQUIRED)
+
+
+@pytest.mark.parametrize("origin", [None, "nope", S.NEEDS_ATTENTION, S.DONE, S.CANCELLED])
+def test_leaving_needs_attention_requires_a_known_origin(origin: object) -> None:
+    with pytest.raises(InvalidTransition):
+        check_transition(S.NEEDS_ATTENTION, S.CANCELLED, None, origin)  # type: ignore[arg-type]
+    assert not can_transition(S.NEEDS_ATTENTION, S.CANCELLED, None, origin)  # type: ignore[arg-type]
+
+
+def test_an_origin_is_refused_when_not_leaving_needs_attention() -> None:
+    with pytest.raises(InvalidTransition):
+        check_transition(S.REQUESTED, S.DESIGN_PENDING, None, S.REQUESTED)
+
+
+def test_the_transition_table_is_only_the_upper_bound_of_the_origin_table() -> None:
+    assert set(TRANSITIONS[S.NEEDS_ATTENTION]) == set().union(*ORIGIN_EXITS.values())
 
 
 def test_expiry_and_supersession_only_where_nothing_is_running() -> None:
