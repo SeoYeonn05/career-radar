@@ -149,7 +149,6 @@ def build_parser() -> argparse.ArgumentParser:
     task_inspect = sub.add_parser("task-inspect", help="read-only inspection of the PR-B Task Store execution gate")
     task_inspect.add_argument("plan", type=Path)
     task_inspect.add_argument("--task-store", type=Path, required=True)
-    task_inspect.add_argument("--task-record-id", type=int, required=True)
     approve = sub.add_parser("approve-intent", help="record a local TTY approval intent (does not enable execution)")
     approve.add_argument("plan", type=Path)
     approve.add_argument("--store-dir", type=Path, required=True)
@@ -215,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan = load_plan(args.plan)
             binding = inspect_task_execution_binding(
                 TaskStore(args.task_store),
-                record_id=args.task_record_id,
+                record_id=plan.scope.task_record_id,
                 scope=plan.scope,
                 now=datetime.now().astimezone(),
             )
@@ -246,7 +245,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not workspace_report.clean:
                 raise CliError("approved workspace is not clean")
             approval_plan = ApprovalPlan(
-                task_id=plan.task_id, title=plan.title, repository=plan.scope.repository,
+                task_id=plan.task_id, task_record_id=plan.scope.task_record_id,
+                title=plan.title, repository=plan.scope.repository,
                 branch=plan.scope.branch, base_sha=plan.scope.base_sha, scope_digest=plan.scope.digest(),
                 expires_at=plan.expires_at, actions=plan.scope.allowed_actions,
                 risk_notice="Claude host process has CLI authentication and unrestricted network; tool limits are not OS isolation.",
