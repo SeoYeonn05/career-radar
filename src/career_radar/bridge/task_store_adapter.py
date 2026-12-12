@@ -21,8 +21,7 @@ from career_radar.bridge.task_record import (
     execution_approval_problem,
     verify_record,
 )
-from career_radar.bridge.task_store import TaskStore
-from career_radar.bridge.tasks import TaskStatus
+from career_radar.bridge.task_store import TaskStore, TaskStoreError
 
 
 class TaskBindingError(ValueError):
@@ -87,6 +86,8 @@ def inspect_task_execution_binding(
     try:
         record = store.load_task(scope.repository, record_id)
         verify_record(record)
+    except TaskStoreError as exc:
+        raise TaskBindingError(f"Task Store lookup failed: {exc.reason}") from exc
     except TaskRecordError as exc:
         raise TaskBindingError(f"Task Record is not verifiable: {exc.reason}") from exc
 
